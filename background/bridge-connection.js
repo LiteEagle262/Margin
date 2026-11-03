@@ -1,41 +1,13 @@
 // One outbound bridge connection: socket, mutual HMAC handshake, ping replies,
 // reconnect backoff, the feature-flags push and tool calls. background.js runs
-// one per target (the manual MCP bridge and Loom).
+// one per target (the manual MCP bridge and Loom). The handshake (v2, with v1
+// for older servers) is shared/bridge-handshake.js.
 
-const SERVER_PROOF_PREFIX = "margin-bridge-server:";
-const CLIENT_PROOF_PREFIX = "margin-bridge-client:";
+import { answerHelloProof, helloMessage, newClientNonce } from "../shared/bridge-handshake.js";
+
 // Servers older than 2.3.0 enforce 1 MiB and do not advertise it, so that is
 // the safe default until a register/ok says otherwise.
 const LEGACY_BRIDGE_MAX_PAYLOAD_BYTES = 1024 * 1024;
-
-export function randomHex(byteLength) {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-export async function bridgeProof(token, payload) {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(token),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
-  return Array.from(new Uint8Array(signature), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-export function bridgeProofsMatch(expected, provided) {
-  if (typeof expected !== "string" || typeof provided !== "string") return false;
-  if (expected.length !== provided.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < expected.length; i += 1) {
-    mismatch |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
-  }
-  return mismatch === 0;
-}
 
 // getTarget() returns { enabled, port, token } and is read live, so a settings
 // change is picked up on the next connect. refreshTarget, when given, runs
@@ -128,7 +100,9 @@ export function createBridgeConnection({
     if (!target.enabled) return;
     if (isActive()) return;
 
-    const url = `ws://127.0.0.1:${target.port}`;
+    // The port this socket dials, fixed now: the v2 proofs name it.
+    const dialledPort = Number(target.port);
+    const url = `ws://127.0.0.1:${dialledPort}`;
     let ws;
 
     try {
@@ -141,15 +115,10 @@ export function createBridgeConnection({
 
     socket = ws;
     registered = false;
-    const clientNonce = randomHex(32);
+    const clientNonce = newClientNonce();
 
     ws.onopen = () => {
-      ws.send(JSON.stringify({
-        type: "hello",
-        client: "margin-extension",
-        version: getVersion(),
-        nonce: clientNonce
-      }));
+      ws.send(JSON.stringify(helloMessage(clientNonce, getVersion())));
     };
 
     ws.onmessage = async (event) => {
@@ -161,13 +130,14 @@ export function createBridgeConnection({
       }
 
       if (message.type === "hello/proof") {
-        const token = getTarget().token || "";
-        const [expectedServerProof, clientProof] = await Promise.all([
-          bridgeProof(token, `${SERVER_PROOF_PREFIX}${clientNonce}`),
-          bridgeProof(token, `${CLIENT_PROOF_PREFIX}${String(message.nonce || "")}`)
-        ]);
+        const answer = await answerHelloProof({
+          token: getTarget().token || "",
+          port: dialledPort,
+          clientNonce,
+          message
+        });
         if (socket !== ws) return;
-        if (!bridgeProofsMatch(expectedServerProof, message.proof)) {
+        if (!answer.ok) {
           status.lastError = "Bridge server failed authentication";
           disconnect();
           queueReconnect();
@@ -175,7 +145,7 @@ export function createBridgeConnection({
         }
         ws.send(JSON.stringify({
           type: "register",
-          proof: clientProof,
+          proof: answer.proof,
           client: "margin-extension",
           version: getVersion()
         }));

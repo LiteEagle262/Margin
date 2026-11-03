@@ -45,6 +45,11 @@ test("both bridges connect on load, each with its own port and token", async () 
   assert.ok(names.includes("take_snapshot"));
   assert.ok(!names.includes("run_js"));
 
+  // Both speak handshake v2 (shared/bridge-handshake.js), so each proof names the port dialled.
+  assert.equal(loomServer.frames.find((frame) => frame.type === "hello").handshake, 2);
+  assert.equal(manualServer.frames.find((frame) => frame.type === "hello").handshake, 2);
+  assert.equal(loomServer.registered.length, 1);
+
   // Neither token is ever sent; only proofs are.
   const allFrames = network.sockets.flatMap((socket) => socket.sent).join("\n");
   assert.equal(allFrames.includes("loom-secret"), false);

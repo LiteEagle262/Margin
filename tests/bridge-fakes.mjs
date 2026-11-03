@@ -15,8 +15,17 @@ export function createFakeBridgeNetwork() {
     server.frames.push(message);
     if (message.type === "hello") {
       socket.serverNonce = randomBytes(32).toString("hex");
+      socket.clientNonce = message.nonce;
+      // Handshake v2 when the client asks and the server knows it; its proofs
+      // name the port the server listens on (signPort: a relay's real bridge).
+      socket.v2 = message.handshake === 2 && !server.v1Only;
       const proofToken = server.proveWith ?? server.token;
-      reply(socket, {
+      reply(socket, socket.v2 ? {
+        type: "hello/proof",
+        handshake: 2,
+        proof: hmac(proofToken, v2Payload("server", server, socket)),
+        nonce: socket.serverNonce
+      } : {
         type: "hello/proof",
         proof: hmac(proofToken, `margin-bridge-server:${message.nonce}`),
         nonce: socket.serverNonce
@@ -24,7 +33,10 @@ export function createFakeBridgeNetwork() {
       return;
     }
     if (message.type === "register") {
-      if (message.proof !== hmac(server.token, `margin-bridge-client:${socket.serverNonce}`)) {
+      const expected = socket.v2
+        ? hmac(server.token, v2Payload("client", server, socket))
+        : hmac(server.token, `margin-bridge-client:${socket.serverNonce}`);
+      if (message.proof !== expected) {
         setTimeout(() => socket.serverClose(), 0);
         return;
       }
@@ -34,6 +46,11 @@ export function createFakeBridgeNetwork() {
     }
     if (message.type === "feature-flags/set") server.flags.push(message.flags);
     if (message.type === "tool/result") server.results.push(message);
+  }
+
+  function v2Payload(side, server, socket) {
+    const port = server.signPort ?? server.port;
+    return `margin-v2|${side}|${port}|${socket.clientNonce}|${socket.serverNonce}`;
   }
 
   function reply(socket, message) {
@@ -99,7 +116,17 @@ export function createFakeBridgeNetwork() {
     sockets,
     events,
     listen(port, token, options = {}) {
-      const server = { token, proveWith: options.proveWith, frames: [], flags: [], results: [], registered: [] };
+      const server = {
+        port,
+        token,
+        proveWith: options.proveWith,
+        v1Only: options.v1Only === true,
+        signPort: options.signPort,
+        frames: [],
+        flags: [],
+        results: [],
+        registered: []
+      };
       servers.set(port, server);
       return server;
     },

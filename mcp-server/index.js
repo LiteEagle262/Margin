@@ -18,6 +18,7 @@ import {
   isWebSearchEnabled
 } from "./web-search.js";
 
+const VERSION = "2.4.0";
 const DEFAULT_PORT = 9229;
 const DEFAULT_HOST = "127.0.0.1";
 const TOOL_TIMEOUT_MS = 120000;
@@ -39,6 +40,14 @@ const NONCE_PATTERN = /^[0-9a-f]{32,128}$/;
 // Distinct prefixes stop a peer replaying one side's proof back at the other.
 const SERVER_PROOF_PREFIX = "margin-bridge-server:";
 const CLIENT_PROOF_PREFIX = "margin-bridge-client:";
+// Handshake v2 binds both proofs to the port and to both nonces (v2ProofPayload),
+// so a program on the port a peer dials cannot pass the peer's proofs to a real
+// server on another port and back. A v2 client's nonce ends with this mark ("margin-v2"
+// as hex); the v1 server proof covers the nonce, so a relay cannot remove it, and a
+// v1 hello that carries it is a v2 client whose request was stripped: refused.
+const HANDSHAKE_V2 = 2;
+const V2_NONCE_MARK = "6d617267696e2d7632";
+const DOWNGRADE_REFUSED = "Handshake downgrade refused";
 const SERVER_INSTRUCTIONS = [
   "These tools drive the user's own Chrome tabs through the Margin extension.",
   "Prefer browser_batch for anything multi-step: it chains up to 10 actions in one call,",
@@ -120,6 +129,10 @@ export function bridgeProofsMatch(expectedProof, providedProof) {
   const expected = Buffer.from(expectedProof, "utf8");
   const provided = Buffer.from(providedProof, "utf8");
   return expected.length === provided.length && crypto.timingSafeEqual(expected, provided);
+}
+
+export function v2ProofPayload(side, port, clientNonce, serverNonce) {
+  return ["margin-v2", side, String(port), clientNonce, serverNonce].join("|");
 }
 
 function safeSocketSend(socket, message) {
@@ -377,15 +390,16 @@ function connectMirrorUplink({ bridgeHost, bridgePort, bridgeAuthToken }) {
   // A bare IPv6 host has to be bracketed before it can carry a port.
   const urlHost = bridgeHost.includes(":") ? `[${bridgeHost}]` : bridgeHost;
   const socket = new WebSocket(`ws://${urlHost}:${bridgePort}`);
-  const clientNonce = crypto.randomBytes(32).toString("hex");
+  const clientNonce = crypto.randomBytes(32).toString("hex") + V2_NONCE_MARK;
   mirrorSocket = socket;
   mirrorReady = false;
 
   socket.on("open", () => {
     safeSocketSend(socket, {
       type: "hello",
+      handshake: HANDSHAKE_V2,
       client: "margin-mcp-mirror",
-      version: "2.3.1",
+      version: VERSION,
       nonce: clientNonce
     });
   });
@@ -402,7 +416,15 @@ function connectMirrorUplink({ bridgeHost, bridgePort, bridgeAuthToken }) {
     if (message.type === "hello/proof") {
       // Make the owner prove it knows the token first: handing this copy's own
       // proof to an impostor would let it replay that proof at the real owner.
-      if (!bridgeProofsMatch(bridgeProof(bridgeAuthToken, `${SERVER_PROOF_PREFIX}${clientNonce}`), message.proof)) {
+      // An owner older than 2.4.0 answers v1.
+      const serverNonce = String(message.nonce || "");
+      const v2 = message.handshake === HANDSHAKE_V2;
+      const [expected, proof] = v2
+        ? [v2ProofPayload("server", bridgePort, clientNonce, serverNonce),
+          v2ProofPayload("client", bridgePort, clientNonce, serverNonce)]
+        : [`${SERVER_PROOF_PREFIX}${clientNonce}`, `${CLIENT_PROOF_PREFIX}${serverNonce}`];
+      if ((v2 && !NONCE_PATTERN.test(serverNonce)) ||
+          !bridgeProofsMatch(bridgeProof(bridgeAuthToken, expected), message.proof)) {
         log("Bridge owner failed authentication; not mirroring it");
         socket.close(1008, "Authentication failed");
         return;
@@ -410,9 +432,9 @@ function connectMirrorUplink({ bridgeHost, bridgePort, bridgeAuthToken }) {
       safeSocketSend(socket, {
         type: "register",
         role: "mirror",
-        proof: bridgeProof(bridgeAuthToken, `${CLIENT_PROOF_PREFIX}${message.nonce}`),
+        proof: bridgeProof(bridgeAuthToken, proof),
         client: "margin-mcp-mirror",
-        version: "2.3.1"
+        version: VERSION
       });
       return;
     }
@@ -446,6 +468,11 @@ function connectMirrorUplink({ bridgeHost, bridgePort, bridgeAuthToken }) {
 
   // The owner is gone or was never there; the bind retry loop tries both again.
   socket.on("error", () => {});
+}
+
+function listeningPortOf(wss, fallbackPort) {
+  const address = wss.address();
+  return typeof address === "object" && address ? address.port : fallbackPort;
 }
 
 export function startBridgeServer(options = {}) {
@@ -507,6 +534,8 @@ export function startBridgeServer(options = {}) {
 
     let authenticated = false;
     let serverNonce = "";
+    let clientNonce = "";
+    let handshake = 1;
     const authTimer = setTimeout(() => {
       if (!authenticated) {
         closeWithPolicyError(socket, "Registration timed out");
@@ -533,10 +562,23 @@ export function startBridgeServer(options = {}) {
             closeWithPolicyError(socket, "Handshake nonce must be at least 16 random bytes as hex");
             return;
           }
+          const v2 = message.handshake === HANDSHAKE_V2;
+          if (!v2 && String(message.nonce).endsWith(V2_NONCE_MARK)) {
+            closeWithPolicyError(socket, DOWNGRADE_REFUSED);
+            return;
+          }
+          handshake = v2 ? HANDSHAKE_V2 : 1;
+          clientNonce = String(message.nonce);
           serverNonce = crypto.randomBytes(32).toString("hex");
-          safeSocketSend(socket, {
+          safeSocketSend(socket, v2 ? {
             type: "hello/proof",
-            proof: bridgeProof(requiredAuthToken, `${SERVER_PROOF_PREFIX}${message.nonce}`),
+            handshake: HANDSHAKE_V2,
+            proof: bridgeProof(requiredAuthToken,
+              v2ProofPayload("server", listeningPortOf(wss, bridgePort), clientNonce, serverNonce)),
+            nonce: serverNonce
+          } : {
+            type: "hello/proof",
+            proof: bridgeProof(requiredAuthToken, `${SERVER_PROOF_PREFIX}${clientNonce}`),
             nonce: serverNonce
           });
           return;
@@ -547,15 +589,17 @@ export function startBridgeServer(options = {}) {
           return;
         }
 
-        if (!bridgeProofsMatch(bridgeProof(requiredAuthToken, `${CLIENT_PROOF_PREFIX}${serverNonce}`), message.proof)) {
+        const listeningPort = listeningPortOf(wss, bridgePort);
+        const expectedProof = handshake === HANDSHAKE_V2
+          ? bridgeProof(requiredAuthToken, v2ProofPayload("client", listeningPort, clientNonce, serverNonce))
+          : bridgeProof(requiredAuthToken, `${CLIENT_PROOF_PREFIX}${serverNonce}`);
+        if (!bridgeProofsMatch(expectedProof, message.proof)) {
           closeWithPolicyError(socket, "Authentication failed");
           return;
         }
 
         authenticated = true;
         clearTimeout(authTimer);
-        const address = wss.address();
-        const listeningPort = typeof address === "object" && address ? address.port : bridgePort;
 
         if (message.role === "mirror") {
           // Another copy of this server, subscribing so its own MCP client sees
@@ -726,7 +770,7 @@ export async function main() {
   const server = new Server(
     {
       name: "margin-browser",
-      version: "2.3.1"
+      version: VERSION
     },
     {
       capabilities: {

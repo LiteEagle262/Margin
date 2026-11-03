@@ -5,7 +5,8 @@ import {
   normalizeLoomBridgeSettings,
   DEFAULT_MCP_BRIDGE_PORT
 } from "./shared/settings-schema.js";
-import { createBridgeConnection, randomHex } from "./background/bridge-connection.js";
+import { createBridgeConnection } from "./background/bridge-connection.js";
+import { randomHex } from "./shared/bridge-handshake.js";
 import { askLoomHost, createLoomLink } from "./background/loom-link.js";
 import {
   cancelOpenAIDeviceAuthorization,
