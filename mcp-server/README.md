@@ -46,12 +46,14 @@ Keep the Margin side panel open while tools run — the extension executes brows
 ## Security
 
 - Binds to loopback only and rejects non-loopback peers, and browser connections must carry a `chrome-extension://` origin.
-- The extension and the server authenticate each other with an HMAC-SHA256 challenge-response. The token is never transmitted: the extension sends a random nonce, the server answers with `HMAC(token, "margin-bridge-server:" + clientNonce)` and its own nonce, and the extension replies with `HMAC(token, "margin-bridge-client:" + serverNonce)`. Both proofs are compared in constant time, and the distinct prefixes stop either side's proof from being replayed at the other. A process that squats the port learns nothing and is dropped by the extension before any tool traffic.
+- The extension and the server authenticate each other with an HMAC-SHA256 challenge-response, and the token is never transmitted. Since 2.4.0 (handshake v2, Margin 1.8) both proofs name the port and both nonces: the extension sends a random nonce and `handshake: 2`, the server answers with its own nonce and `HMAC(token, "margin-v2|server|" + port + "|" + clientNonce + "|" + serverNonce)`, and the extension replies with the same over `"margin-v2|client|..."`. The extension signs and checks with the port it dialled, the server with the port it listens on, so a program on one port cannot pass the extension's proofs to a server on another port and back. Both proofs are compared in constant time, and the distinct sides stop either proof from being replayed at the other.
+- A v2 client's nonce ends with `6d617267696e2d7632` ("margin-v2" in hex). A hello that carries the mark without `handshake: 2` had its v2 request stripped on the way, so the server refuses it ("Handshake downgrade refused").
+- Older extensions speak v1 (`HMAC(token, "margin-bridge-server:" + clientNonce)` and `HMAC(token, "margin-bridge-client:" + serverNonce)`), and 2.4.0 still accepts it. A v1 proof names no port, so update the extension to get the port binding.
 - Tools disabled in Margin's Tool Access settings are neither listed nor callable — including web search — and pushed tool definitions are validated before being served.
 
 ## Compatibility
 
-Requires Margin extension v1.6 or newer, which performs the mutual handshake above and pushes tool schemas over the bridge. Older extensions fail authentication and cannot connect.
+Requires Margin extension v1.6 or newer, which performs the mutual handshake above and pushes tool schemas over the bridge. Older extensions fail authentication and cannot connect. Margin 1.8 and this server 2.4.0 speak handshake v2; each still speaks v1 with an older copy of the other.
 
 ## License
 

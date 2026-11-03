@@ -19,6 +19,7 @@ import { MCP_PROXIED_TOOLS, toMcpToolSchema } from "./shared/tool-schemas.js";
 import { buildJournalEntry, appendJournalEntry } from "./shared/journal.js";
 import { BUILT_IN_TOOL_NAMES, DEFAULT_ENABLED_TOOLS } from "./sidepanel/settings/sections/tool-access.js";
 import { BATCH_TOOL_NAME, runBatch } from "./shared/batch-core.js";
+import { answerHelloProof, helloMessage, newClientNonce, randomHex } from "./shared/bridge-handshake.js";
 
 // A server holds its client's first tools/list open for a few seconds; starting
 // low puts the first retries inside that window instead of after it. The cap
@@ -27,8 +28,6 @@ import { BATCH_TOOL_NAME, runBatch } from "./shared/batch-core.js";
 const RECONNECT_BASE_DELAY_MS = 750;
 const RECONNECT_MAX_DELAY_MS = 5000;
 const KEEPALIVE_ALARM = "margin-bridge-keepalive";
-const SERVER_PROOF_PREFIX = "margin-bridge-server:";
-const CLIENT_PROOF_PREFIX = "margin-bridge-client:";
 const LEGACY_BRIDGE_MAX_PAYLOAD_BYTES = 1024 * 1024;
 
 // Keep extension secrets inaccessible to any future content script.
@@ -402,35 +401,6 @@ function ensureMcpBridgeDefaults(forceNewToken = false) {
   return mcpBridgeDefaultsPromise;
 }
 
-function randomHex(byteLength) {
-  const bytes = new Uint8Array(byteLength);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function bridgeProof(token, payload) {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(token),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(payload));
-  return Array.from(new Uint8Array(signature), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function bridgeProofsMatch(expected, provided) {
-  if (typeof expected !== "string" || typeof provided !== "string") return false;
-  if (expected.length !== provided.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < expected.length; i += 1) {
-    mismatch |= expected.charCodeAt(i) ^ provided.charCodeAt(i);
-  }
-  return mismatch === 0;
-}
-
 async function loadMcpBridgeConfig() {
   await ensureMcpBridgeDefaults(false);
   const stored = await chrome.storage.local.get(["mcpBridge"]);
@@ -608,7 +578,9 @@ function connectBridge() {
     return;
   }
 
-  const url = `ws://127.0.0.1:${bridgeConfig.port}`;
+  // The port this socket dials, fixed now: the v2 proofs name it.
+  const dialledPort = Number(bridgeConfig.port);
+  const url = `ws://127.0.0.1:${dialledPort}`;
   let socket;
 
   try {
@@ -621,15 +593,10 @@ function connectBridge() {
 
   bridgeSocket = socket;
   bridgeRegistered = false;
-  const clientNonce = randomHex(32);
+  const clientNonce = newClientNonce();
 
   socket.onopen = () => {
-    socket.send(JSON.stringify({
-      type: "hello",
-      client: "margin-extension",
-      version: chrome.runtime.getManifest().version,
-      nonce: clientNonce
-    }));
+    socket.send(JSON.stringify(helloMessage(clientNonce, chrome.runtime.getManifest().version)));
   };
 
   socket.onmessage = async (event) => {
@@ -641,13 +608,14 @@ function connectBridge() {
     }
 
     if (message.type === "hello/proof") {
-      const token = bridgeConfig.token || "";
-      const [expectedServerProof, clientProof] = await Promise.all([
-        bridgeProof(token, `${SERVER_PROOF_PREFIX}${clientNonce}`),
-        bridgeProof(token, `${CLIENT_PROOF_PREFIX}${String(message.nonce || "")}`)
-      ]);
+      const answer = await answerHelloProof({
+        token: bridgeConfig.token || "",
+        port: dialledPort,
+        clientNonce,
+        message
+      });
       if (bridgeSocket !== socket) return;
-      if (!bridgeProofsMatch(expectedServerProof, message.proof)) {
+      if (!answer.ok) {
         bridgeStatus.lastError = "Bridge server failed authentication";
         disconnectBridge();
         queueReconnect();
@@ -655,7 +623,7 @@ function connectBridge() {
       }
       socket.send(JSON.stringify({
         type: "register",
-        proof: clientProof,
+        proof: answer.proof,
         client: "margin-extension",
         version: chrome.runtime.getManifest().version
       }));
