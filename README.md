@@ -73,7 +73,7 @@ The bridge points the other way: it lets an external MCP client drive your real 
    ```
 
    The settings panel also renders a ready-to-paste JSON config for clients that use one.
-3. Keep Chrome and the Margin side panel open while tools run.
+3. Keep Chrome open while tools run. The side panel can be closed.
 
 The extension and the server authenticate each other with an HMAC challenge-response over loopback, and the
 extension pushes its tool definitions at connect time, so the server exposes exactly the tools your extension
@@ -86,6 +86,17 @@ registers a native-messaging host that hands Margin the local port and a token f
 gets the tools you have turned on under Tool Access, with the same gating as the MCP bridge. This is a
 separate connection, so the MCP bridge above keeps working alongside it. Switch it off under
 **Settings → Loom**. The Loom token is held in memory only and is never saved or exported.
+
+### 1.8.1
+
+Bridge calls time out after 115 seconds. Disconnecting stops further actions in a batch. If an action's
+outcome is unknown, check the page before retrying. Margin reconnects without replaying the call.
+
+To investigate a slow reply, turn on **Settings → Loom → Record bridge diagnostic trace**. Close the
+panel and DevTools, run the tool, then reopen **Settings → Loom → View trace**. Use **Refresh trace**
+to update the timings. The worker keeps the last 24 calls per bridge in memory. Each authenticated
+peer can request its own trace with `diagnostics/get`. Turning tracing off or restarting the worker
+clears the history.
 
 ## Development
 
