@@ -41,7 +41,10 @@ export function createFakeBridgeNetwork() {
         return;
       }
       server.registered.push(socket);
-      reply(socket, { type: "register/ok", maxPayloadBytes: 4 * 1024 * 1024 });
+      reply(socket, {
+        type: "register/ok", maxPayloadBytes: 4 * 1024 * 1024,
+        capabilities: server.capabilities
+      });
       return;
     }
     if (message.type === "feature-flags/set") server.flags.push(message.flags);
@@ -122,6 +125,7 @@ export function createFakeBridgeNetwork() {
         proveWith: options.proveWith,
         v1Only: options.v1Only === true,
         signPort: options.signPort,
+        capabilities: options.capabilities,
         frames: [],
         flags: [],
         results: [],
@@ -222,7 +226,7 @@ export function createBackgroundChrome({ local = {}, nativeRuntime }) {
       onRemoved: capturingEvent()
     },
     runtime: {
-      getManifest() { return { version: "1.7.0" }; },
+      getManifest() { return { version: "1.8.1" }; },
       get lastError() { return nativeRuntime.lastError; },
       connectNative: (name) => nativeRuntime.connectNative(name),
       onInstalled: capturingEvent(),
@@ -283,3 +287,21 @@ export function createBackgroundChrome({ local = {}, nativeRuntime }) {
     }
   };
 }
+
+// Evaluate a new background entry point with isolated storage and sockets.
+let workerNumber = 0;
+export async function bootWorker(t, { network = createFakeBridgeNetwork(), local = {}, port = 40123, serverOptions } = {}) {
+  const server = network.listen(port, "fixture", serverOptions);
+  const nativeRuntime = createFakeNativeRuntime((host) => host.reply({ v: 1, port, token: "fixture" }));
+  const env = createBackgroundChrome({ nativeRuntime, local });
+  globalThis.chrome = env.chrome;
+  globalThis.WebSocket = network.WebSocket;
+  t.after(() => env.changeLocal({ loomBridge: { enabled: false }, mcpBridge: { enabled: false } }));
+  await import(`../background.js?worker=${++workerNumber}`);
+  await waitFor(() => server.flags.length === 1);
+  const socket = server.registered[0];
+  const call = (id, name, args = {}) => socket.receive({ type: "tool/call", id, name, arguments: args });
+  return { ...env, server, network, socket, nativeRuntime, call };
+}
+
+export const flush = () => new Promise((resolve) => setImmediate(resolve));

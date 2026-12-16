@@ -64,9 +64,11 @@ function truncateText(value, maxChars) {
   return `${text.slice(0, Math.max(0, maxChars - 80))}\n\n[Truncated: ${text.length - maxChars} additional characters omitted]`;
 }
 
-async function tavilyRequest(endpoint, body, apiKey) {
+async function tavilyRequest(endpoint, body, apiKey, call) {
+  call?.check();
   const response = await fetch(`https://api.tavily.com/${endpoint}`, {
     method: "POST",
+    signal: call?.signal,
     headers: {
       "Content-Type": "application/json",
       "Authorization": `Bearer ${apiKey}`
@@ -94,7 +96,7 @@ async function tavilyRequest(endpoint, body, apiKey) {
 
 const WEB_SEARCH_PROVIDER_ADAPTERS = {
   tavily: {
-    async search(args, config) {
+    async search(args, config, call) {
       const query = String(args.query || "").trim();
       if (!query) return createWebSearchError("search_web requires query.", { tool: "search_web" });
 
@@ -115,7 +117,7 @@ const WEB_SEARCH_PROVIDER_ADAPTERS = {
       };
       if (site) payload.include_domains = [site];
 
-      const data = await tavilyRequest("search", payload, config.apiKey);
+      const data = await tavilyRequest("search", payload, config.apiKey, call);
       return {
         ok: true,
         provider: "tavily",
@@ -141,7 +143,7 @@ const WEB_SEARCH_PROVIDER_ADAPTERS = {
       };
     },
 
-    async fetchResult(args, config) {
+    async fetchResult(args, config, call) {
       const url = String(args.url || "").trim();
       if (!url) return createWebSearchError("fetch_search_result requires url.", { tool: "fetch_search_result" });
 
@@ -162,7 +164,7 @@ const WEB_SEARCH_PROVIDER_ADAPTERS = {
         format: args.format === "text" ? "text" : "markdown",
         include_images: false,
         include_favicon: false
-      }, config.apiKey);
+      }, config.apiKey, call);
 
       const result = Array.isArray(data.results) ? data.results[0] : null;
       const failed = Array.isArray(data.failed_results) ? data.failed_results[0] : null;
@@ -191,7 +193,7 @@ const WEB_SEARCH_PROVIDER_ADAPTERS = {
   }
 };
 
-export async function executeWebSearchTool(name, args = {}, rawConfig = {}) {
+export async function executeWebSearchTool(name, args = {}, rawConfig = {}, call) {
   const config = normalizeWebSearchSettings(rawConfig);
   if (!config.enabled) {
     return createWebSearchError("Web search is disabled in settings.", { tool: name, recoverable: false });
@@ -206,8 +208,8 @@ export async function executeWebSearchTool(name, args = {}, rawConfig = {}) {
   }
 
   try {
-    if (name === "search_web") return await adapter.search(args, config);
-    if (name === "fetch_search_result") return await adapter.fetchResult(args, config);
+    if (name === "search_web") return await adapter.search(args, config, call);
+    if (name === "fetch_search_result") return await adapter.fetchResult(args, config, call);
     return createWebSearchError(`Unknown web search tool "${name}".`, { tool: name, recoverable: false });
   } catch (err) {
     return createWebSearchError(err.message || String(err), { tool: name });

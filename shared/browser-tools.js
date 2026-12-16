@@ -1,15 +1,16 @@
+import { chromeCall, cleanupContext, attachDebugger, debuggerCommand, detachDebugger } from "./browser-call.js";
 import { isNetworkCaptureActive, executeNetworkTool } from "./network-logs.js";
 
-async function getLatchedTabRecord() {
+async function getLatchedTabRecord(call) {
   try {
-    const stored = await chrome.storage.session.get(["latchedTab"]);
+    const stored = await chromeCall(call, "storage.session.get", () => chrome.storage.session.get(["latchedTab"]));
     const latched = stored.latchedTab;
     if (!latched || typeof latched.tabId !== "number") return null;
     try {
-      const tab = await chrome.tabs.get(latched.tabId);
+      const tab = await chromeCall(call, "tabs.get", () => chrome.tabs.get(latched.tabId));
       return tab ? { tabId: tab.id, url: tab.url || latched.url || "", title: tab.title || latched.title || "", windowId: tab.windowId } : null;
     } catch {
-      await chrome.storage.session.remove("latchedTab");
+      await chromeCall(call, "storage.session.remove", () => chrome.storage.session.remove("latchedTab"));
       return null;
     }
   } catch {
@@ -18,15 +19,15 @@ async function getLatchedTabRecord() {
 }
 
 // A latch takes precedence over the foreground tab for every browser tool.
-export async function getActiveTabId() {
-  const latched = await getLatchedTabRecord();
+export async function getActiveTabId(call) {
+  const latched = await getLatchedTabRecord(call);
   if (latched) return latched.tabId;
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await chromeCall(call, "tabs.query", () => chrome.tabs.query({ active: true, currentWindow: true }));
   return tab ? tab.id : null;
 }
 
-async function getActiveTabInfo() {
-  const latched = await getLatchedTabRecord();
+async function getActiveTabInfo(call) {
+  const latched = await getLatchedTabRecord(call);
   if (latched) {
     return {
       id: latched.tabId,
@@ -36,7 +37,7 @@ async function getActiveTabInfo() {
       latched: true
     };
   }
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const [tab] = await chromeCall(call, "tabs.query", () => chrome.tabs.query({ active: true, currentWindow: true }));
   if (!tab) return null;
   return {
     id: tab.id,
@@ -49,10 +50,10 @@ async function getActiveTabInfo() {
 
 // A second Chrome window full of tabs is invisible to a currentWindow query,
 // and a caller that cannot see a tab cannot navigate to it.
-async function listOpenTabs() {
-  const tabs = await chrome.tabs.query({});
-  const latched = await getLatchedTabRecord();
-  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+async function listOpenTabs(call) {
+  const tabs = await chromeCall(call, "tabs.query", () => chrome.tabs.query({}));
+  const latched = await getLatchedTabRecord(call);
+  const [active] = await chromeCall(call, "tabs.query", () => chrome.tabs.query({ active: true, currentWindow: true }));
   return {
     count: tabs.length,
     current_window_id: active ? active.windowId : null,
@@ -67,7 +68,7 @@ async function listOpenTabs() {
   };
 }
 
-async function navigateTab(args = {}) {
+async function navigateTab(call, args = {}) {
   const tool = "navigate";
   if (args.new_tab === true && args.tab_id !== undefined && args.tab_id !== null) {
     return toolError(tool, "invalid_arguments", "navigate takes new_tab or tab_id, not both.", { recoverable: false });
@@ -82,35 +83,35 @@ async function navigateTab(args = {}) {
     throw new Error("Margin navigation is limited to http:// and https:// URLs.");
   }
 
-  const latched = await getLatchedTabRecord();
+  const latched = await getLatchedTabRecord(call);
   const newTab = args.new_tab === true;
   let tabId;
   if (newTab) {
-    const created = await chrome.tabs.create({ url: destination.href, active: true });
+    const created = await chromeCall(call, "tabs.create", () => chrome.tabs.create({ url: destination.href, active: true }));
     tabId = created ? created.id : null;
   } else if (args.tab_id !== undefined && args.tab_id !== null) {
     tabId = Number(args.tab_id);
     let tab;
     try {
-      tab = await chrome.tabs.get(tabId);
-      await chrome.tabs.update(tabId, { url: destination.href, active: true });
+      tab = await chromeCall(call, "tabs.get", () => chrome.tabs.get(tabId));
     } catch (err) {
       return toolError(tool, "tab_not_found", `No tab with id ${tabId}: ${err.message}`, {
         next_actions: [{ tool: "list_tabs", reason: "List every open tab and pick a current tab id." }]
       });
     }
+    await chromeCall(call, "tabs.update", () => chrome.tabs.update(tabId, { url: destination.href, active: true }));
     // Activating a tab selects it inside its own window without focusing that
     // window, which leaves the tab the other tools drive genuinely ambiguous:
     // run twice from an identical starting state, the next tool landed once on
     // the navigated tab in the background window and once on the foreground
     // window's tab. Focusing the window settles it.
     if (typeof tab.windowId === "number") {
-      await chrome.windows.update(tab.windowId, { focused: true });
+      await chromeCall(call, "windows.update", () => chrome.windows.update(tab.windowId, { focused: true }));
     }
   } else {
-    tabId = await getActiveTabId();
+    tabId = await getActiveTabId(call);
     if (!tabId) throw new Error("No active tab in current window.");
-    await chrome.tabs.update(tabId, { url: destination.href });
+    await chromeCall(call, "tabs.update", () => chrome.tabs.update(tabId, { url: destination.href }));
   }
 
   const data = { tab_id: tabId, url: destination.href, new_tab: newTab };
@@ -122,7 +123,7 @@ async function navigateTab(args = {}) {
   return toolOk(tool, `Navigated tab ${tabId} to ${destination.href}`, data);
 }
 
-async function switchToTab(args = {}) {
+async function switchToTab(call, args = {}) {
   const tool = "switch_tab";
   if (args.tab_id === undefined || args.tab_id === null || !Number.isInteger(Number(args.tab_id))) {
     return toolError(tool, "invalid_arguments", "switch_tab requires tab_id, a tab id from list_tabs.", { recoverable: false });
@@ -131,19 +132,19 @@ async function switchToTab(args = {}) {
 
   let tab;
   try {
-    tab = await chrome.tabs.get(tabId);
+    tab = await chromeCall(call, "tabs.get", () => chrome.tabs.get(tabId));
   } catch (err) {
     return toolError(tool, "tab_not_found", `No tab with id ${tabId}: ${err.message}`, {
       next_actions: [{ tool: "list_tabs", reason: "List every open tab and pick a current tab id." }]
     });
   }
 
-  const latched = await getLatchedTabRecord();
-  await chrome.tabs.update(tabId, { active: true });
+  const latched = await getLatchedTabRecord(call);
+  await chromeCall(call, "tabs.update", () => chrome.tabs.update(tabId, { active: true }));
   // tabs.update only selects a tab inside its own window, so without the window
   // focus a tab in a background window is "active" behind the foreground one.
   if (typeof tab.windowId === "number") {
-    await chrome.windows.update(tab.windowId, { focused: true });
+    await chromeCall(call, "windows.update", () => chrome.windows.update(tab.windowId, { focused: true }));
   }
 
   const data = { tab_id: tabId, url: tab.url || "", title: tab.title || "", windowId: tab.windowId };
@@ -172,47 +173,57 @@ function isTransientInjectionError(message) {
 // script that never ran. A pending attempt is therefore reported as the same
 // class of transient failure as a frame-removed rejection, and its result is
 // dropped: settling late would hand back state from a document already gone.
-function boundInjectionAttempt(injection, boundMs) {
+function boundInjectionAttempt(injection, boundMs, signal) {
   let timer = null;
   // The abandoned attempt still needs a handler or its late rejection surfaces
   // as an unhandled one in the service worker.
   injection.catch(() => {});
+  let cancel;
   const expiry = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
     timer = setTimeout(() => {
-      reject(new Error(`The tab was navigating and the injected script never ran within ${boundMs}ms.`));
+      reject(new Error(`The tab was navigating or did not respond. Injection timed out after ${boundMs}ms.`));
     }, boundMs);
   });
-  return Promise.race([injection, expiry]).finally(() => clearTimeout(timer));
+  return Promise.race([injection, expiry]).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
+  });
 }
 
 // retryTransient is opt-in: a retry re-runs the injection against the document
 // that replaced the torn-down frame, so it is only safe where re-running changes
 // nothing. An observation can be repeated; a click, a keypress or a POST cannot.
 //
-// injectionDeadline is an absolute timestamp (0 leaves every attempt unbounded)
+// injectionDeadline is an absolute timestamp for retryable observations
 // so the attempts cannot stack: the first gets whatever budget is left, and once
 // the deadline has passed the rest fall to the 1s floor. A per-attempt bound
 // would hand all five the full budget, so a 60s wait_for could burn ~310s and
 // blow past the bridge's 120s tool timeout — the stall this is here to prevent.
 // Absolute, the same wait caps at 60 + 2 + 4x1 + backoff, near 67s.
-async function runScriptInActiveTab(func, args = [], { retryTransient = false, injectionDeadline = 0 } = {}) {
-  const tabId = await getActiveTabId();
+async function runScriptInActiveTab(call, func, args = [], { retryTransient = false, injectionDeadline = 0, targetTab } = {}) {
+  const tabId = targetTab ?? await getActiveTabId(call);
   if (!tabId) throw new Error("No active tab in current window.");
   const attempts = retryTransient ? 5 : 1;
   let lastError = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    call?.check();
     if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 250));
     try {
-      const injection = chrome.scripting.executeScript({
+      const injection = chromeCall(call, "scripting.executeScript", () => chrome.scripting.executeScript({
         target: { tabId },
         func,
         args
-      });
-      const results = injectionDeadline > 0
-        ? await boundInjectionAttempt(injection, Math.max(injectionDeadline - Date.now(), 1000))
-        : await injection;
+      }));
+      const boundMs = injectionDeadline > 0 ? Math.max(injectionDeadline - Date.now(), 1000) : 115000;
+      const results = await boundInjectionAttempt(injection, boundMs, call?.signal);
       return results && results[0] ? results[0].result : null;
     } catch (err) {
+      call?.check();
+      if (!retryTransient) {
+        throw new Error(`${err.message} Action outcome unknown. Check before retrying.`);
+      }
       if (!isTransientInjectionError(err && err.message)) throw err;
       lastError = err;
     }
@@ -220,67 +231,45 @@ async function runScriptInActiveTab(func, args = [], { retryTransient = false, i
   throw lastError;
 }
 
-async function runJsViaDebugger(tool, code) {
-  const tabId = await getActiveTabId();
+async function runJsViaDebugger(call, tool, code) {
+  const tabId = await getActiveTabId(call);
   if (!tabId) throw new Error("No active tab in current window.");
 
-  const keepAttached = isNetworkCaptureActive(tabId);
-  const scriptError = (message) => toolError(tool, "script_error", message, {
-    next_actions: [{ tool, reason: "Fix the script and retry." }]
-  });
-
-  return new Promise((resolve) => {
-    chrome.debugger.attach({ tabId }, "1.3", () => {
-      const err = chrome.runtime.lastError;
-      if (err && !err.message.includes("Already attached") && !err.message.includes("debugger is already attached")) {
-        resolve(toolError(tool, "debugger_attach_failed", `Could not attach the debugger: ${err.message}`));
-        return;
-      }
-
-      // replMode is what the DevTools console uses: one persistent scope would
-      // otherwise reject a second call that re-declares a const from the first.
-      chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-        expression: code,
-        returnByValue: true,
-        awaitPromise: true,
-        replMode: true
-      }, (result) => {
-        const cmdErr = chrome.runtime.lastError;
-
-        const finish = (value) => {
-          if (keepAttached) {
-            resolve(value);
-            return;
-          }
-          chrome.debugger.detach({ tabId }, () => {
-            void chrome.runtime.lastError;
-            resolve(value);
-          });
-        };
-
-        if (cmdErr) {
-          finish(scriptError(cmdErr.message));
-          return;
-        }
-
-        if (result.exceptionDetails) {
-          const desc = result.exceptionDetails.exception
-            ? result.exceptionDetails.exception.description
-            : "Execution threw an exception";
-          finish(scriptError(String(desc)));
-        } else {
-          const resObj = result.result || {};
-          if (resObj.value !== undefined) {
-            finish(typeof resObj.value === "object" ? JSON.stringify(resObj.value) : String(resObj.value));
-          } else if (resObj.description !== undefined) {
-            finish(String(resObj.description));
-          } else {
-            finish(String(resObj.type || "undefined"));
-          }
-        }
+  return withDebugger(call, tabId, tool, async (command) => {
+    // replMode allows a later call to redeclare a const.
+    try {
+      const result = await command("Runtime.evaluate", {
+        expression: code, returnByValue: true, awaitPromise: true, replMode: true
       });
-    });
+      if (result.exceptionDetails) {
+        throw new Error(result.exceptionDetails.exception?.description || "Execution threw an exception");
+      }
+      const value = result.result || {};
+      if (value.value !== undefined) {
+        return typeof value.value === "object" ? JSON.stringify(value.value) : String(value.value);
+      }
+      return String(value.description ?? value.type ?? "undefined");
+    } catch (err) {
+      return toolError(tool, "script_error", err.message, {
+        next_actions: [{ tool, reason: "Fix the script and retry." }]
+      });
+    }
   });
+}
+
+async function withDebugger(call, tabId, tool, run) {
+  const keepAttached = isNetworkCaptureActive(tabId);
+  try {
+    await attachDebugger(call, tabId);
+  } catch (err) {
+    if (!tool) throw err;
+    return toolError(tool, "debugger_attach_failed", `Could not attach the debugger: ${err.message}`);
+  }
+  try {
+    return await run((method, params) => debuggerCommand(call, tabId, method, params));
+  } finally {
+    if (!keepAttached) await detachDebugger(tabId, call);
+  }
 }
 
 function normalizeAuthenticatorDomain(value) {
@@ -357,8 +346,8 @@ async function generateTotp(secret, now = Date.now()) {
   return { code, period, digits, secondsRemaining };
 }
 
-async function getAuthenticatorKeyMap() {
-  const stored = await chrome.storage.local.get(["authManualKeys"]);
+async function getAuthenticatorKeyMap(call) {
+  const stored = await chromeCall(call, "storage.local.get", () => chrome.storage.local.get(["authManualKeys"]));
   const raw = stored.authManualKeys && typeof stored.authManualKeys === "object" ? stored.authManualKeys : {};
   return Object.entries(raw).reduce((acc, [domain, key]) => {
     const normalizedDomain = normalizeAuthenticatorDomain(domain);
@@ -378,11 +367,11 @@ function findAuthenticatorKeyForDomain(keys, domain) {
 
 // Codes are minted only for the site the user is on, never for an
 // arbitrary saved domain a page could name.
-async function mintAuthenticatorCodeForActiveTab(tool) {
-  const tab = await getActiveTabInfo();
+async function mintAuthenticatorCodeForActiveTab(call, tool) {
+  const tab = await getActiveTabInfo(call);
   const domain = normalizeAuthenticatorDomain(tab?.url || "");
   if (!domain) return { error: toolError(tool, "no_active_domain", "No active website domain is available.", { recoverable: false }) };
-  const keys = await getAuthenticatorKeyMap();
+  const keys = await getAuthenticatorKeyMap(call);
   const match = findAuthenticatorKeyForDomain(keys, domain);
   if (!match) {
     return { error: toolError(tool, "no_saved_key", `No authenticator manual key saved for "${domain}". Add it in Margin settings first.`, { recoverable: false }) };
@@ -400,32 +389,11 @@ function scrubSecretFromResult(result, code) {
 }
 
 // The debugger can capture a latched background tab; captureVisibleTab cannot.
-async function captureTabViaDebugger(tabId) {
-  const keepAttached = isNetworkCaptureActive(tabId);
-  return new Promise((resolve, reject) => {
-    chrome.debugger.attach({ tabId }, "1.3", () => {
-      const err = chrome.runtime.lastError;
-      if (err && !err.message.includes("Already attached") && !err.message.includes("debugger is already attached")) {
-        reject(new Error(err.message));
-        return;
-      }
-      const finish = (fn) => {
-        if (keepAttached) { fn(); return; }
-        chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; fn(); });
-      };
-      chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", { format: "png" }, (result) => {
-        const cmdErr = chrome.runtime.lastError;
-        if (cmdErr) {
-          finish(() => reject(new Error(cmdErr.message)));
-          return;
-        }
-        if (!result || !result.data) {
-          finish(() => reject(new Error("No screenshot data returned")));
-          return;
-        }
-        finish(() => resolve(`data:image/png;base64,${result.data}`));
-      });
-    });
+async function captureTabViaDebugger(call, tabId) {
+  return withDebugger(call, tabId, null, async (command) => {
+    const result = await command("Page.captureScreenshot", { format: "png" });
+    if (!result?.data) throw new Error("No screenshot data returned");
+    return `data:image/png;base64,${result.data}`;
   });
 }
 
@@ -1013,9 +981,9 @@ export function pageAgentScript(input) {
   return { ok: false, error_code: "unknown_action", message: `Unknown action ${input.action}.`, target };
 }
 
-async function takePageSnapshot(args = {}) {
+async function takePageSnapshot(call, args = {}) {
   const limit = Math.min(Math.max(Number(args.limit) || 80, 10), 200);
-  return await runScriptInActiveTab(pageAgentScript, [{
+  return await runScriptInActiveTab(call, pageAgentScript, [{
     op: "snapshot",
     limit,
     verbose: args.verbose === true,
@@ -1023,19 +991,19 @@ async function takePageSnapshot(args = {}) {
   }], { retryTransient: true, injectionDeadline: Date.now() + 15000 });
 }
 
-async function maybeAttachSnapshot(result, args = {}) {
+async function maybeAttachSnapshot(call, result, args = {}) {
   if (!args.include_snapshot) return result;
   try {
     result.data = result.data || {};
-    result.data.snapshot = await takePageSnapshot({ limit: 80, verbose: false });
+    result.data.snapshot = await takePageSnapshot(call, { limit: 80, verbose: false });
   } catch (err) {
     result.data.snapshot_error = err.message;
   }
   return result;
 }
 
-async function interactWithElement(tool, args = {}, action = "click") {
-  const result = await runScriptInActiveTab(pageAgentScript, [{
+async function interactWithElement(call, tool, args = {}, action = "click", targetTab) {
+  const result = await runScriptInActiveTab(call, pageAgentScript, [{
     op: "interact",
     action,
     uid: args.uid,
@@ -1048,7 +1016,7 @@ async function interactWithElement(tool, args = {}, action = "click") {
     amount: args.amount,
     dblClick: args.dblClick === true,
     rightClick: args.rightClick === true
-  }]);
+  }], { targetTab });
 
   if (!result || result.ok !== true) {
     return toolError(tool, result?.error_code || "action_failed", result?.message || "Element action failed.", {
@@ -1079,13 +1047,13 @@ async function interactWithElement(tool, args = {}, action = "click") {
   if (result.target) {
     success.element = { role: result.target.role, name: result.target.name, tag: result.target.tag };
   }
-  return await maybeAttachSnapshot(success, args);
+  return await maybeAttachSnapshot(call, success, args);
 }
 
-async function pressKeyInActiveTab(args = {}) {
+async function pressKeyInActiveTab(call, args = {}) {
   const key = String(args.key || "").trim();
   if (!key) return toolError("press_key", "missing_key", "press_key requires key.", { recoverable: false });
-  const result = await runScriptInActiveTab((keyText) => {
+  const result = await runScriptInActiveTab(call, (keyText) => {
     const parts = keyText.split("+").map((part) => part.trim()).filter(Boolean);
     const key = parts.pop() || keyText;
     const init = {
@@ -1102,17 +1070,17 @@ async function pressKeyInActiveTab(args = {}) {
     target.dispatchEvent(new KeyboardEvent("keyup", init));
     return { activeTag: target?.tagName || "", key };
   }, [key]);
-  return await maybeAttachSnapshot(toolOk("press_key", `Pressed ${key}.`, result), args);
+  return await maybeAttachSnapshot(call, toolOk("press_key", `Pressed ${key}.`, result), args);
 }
 
-async function waitForPageState(args = {}) {
+async function waitForPageState(call, args = {}) {
   const timeout = Math.min(Math.max(Number(args.timeout) || 8000, 250), 60000);
   // A frame teardown re-injects this wait with the same args, so the budget is an
   // absolute deadline: a retried wait must not restart the caller's clock. The
   // injection is bounded by that same deadline plus a 2s margin, which is what
   // separates a script still legitimately waiting from one that never started.
   const deadline = Date.now() + timeout;
-  const result = await runScriptInActiveTab((input) => {
+  const result = await runScriptInActiveTab(call, (input) => {
     return new Promise((resolve) => {
       const start = Date.now();
       // Mirrors normText inside pageAgentScript; the two are serialized separately.
@@ -1166,25 +1134,25 @@ async function waitForPageState(args = {}) {
       next_actions: [{ tool: "take_snapshot", reason: "Inspect current page state after timeout." }]
     });
   }
-  return await maybeAttachSnapshot(toolOk("wait_for", "Requested page state appeared.", result), args);
+  return await maybeAttachSnapshot(call, toolOk("wait_for", "Requested page state appeared.", result), args);
 }
 
-async function evaluateScriptFunction(args = {}) {
+async function evaluateScriptFunction(call, args = {}) {
   const fnText = String(args.function || "");
   if (!fnText.trim()) return toolError("evaluate_script", "missing_function", "evaluate_script requires function.", { recoverable: false });
   const wrapped = `(${fnText})(...${JSON.stringify(Array.isArray(args.args) ? args.args : [])})`;
-  const raw = await runJsViaDebugger("evaluate_script", wrapped);
+  const raw = await runJsViaDebugger(call, "evaluate_script", wrapped);
   if (raw?.ok === false) return raw;
   return toolOk("evaluate_script", "Script evaluated.", { result: raw });
 }
 
 // Run requests in-page so the selected tab's origin and cookies apply.
-async function httpRequestViaPage(args = {}) {
+async function httpRequestViaPage(call, args = {}) {
   const url = String(args.url || "").trim();
   if (!url) return toolError("http_request", "missing_url", "http_request requires url.", { recoverable: false });
   const maxChars = Math.min(Math.max(Number(args.max_response_chars) || 20000, 0), 200000);
 
-  const result = await runScriptInActiveTab(async (input) => {
+  const result = await runScriptInActiveTab(call, async (input) => {
     const started = performance.now();
     try {
       const method = String(input.method || "GET").toUpperCase();
@@ -1227,11 +1195,11 @@ async function httpRequestViaPage(args = {}) {
 // chrome.cookies is required for httpOnly cookies that page scripts cannot access.
 // Cookies are read only for the tab the user is on, so a page cannot talk the
 // agent into handing over another site's session.
-async function getCookiesForTool(args = {}) {
+async function getCookiesForTool(call, args = {}) {
   if (!chrome.cookies) {
     return toolError("get_cookies", "missing_permission", "The optional \"cookies\" permission is not granted. Grant it in Margin settings to read cookies.", { recoverable: false });
   }
-  const tab = await getActiveTabInfo();
+  const tab = await getActiveTabInfo(call);
   const targetUrl = tab?.url || "";
   if (!targetUrl) return toolError("get_cookies", "no_active_tab", "No active tab URL is available.", { recoverable: false });
 
@@ -1244,7 +1212,7 @@ async function getCookiesForTool(args = {}) {
 
   const query = { url: normalizedUrl };
   if (args.name) query.name = String(args.name);
-  const cookies = await chrome.cookies.getAll(query);
+  const cookies = await chromeCall(call, "cookies.getAll", () => chrome.cookies.getAll(query));
   const mapped = cookies.map((c) => ({
     name: c.name,
     value: c.value,
@@ -1259,10 +1227,10 @@ async function getCookiesForTool(args = {}) {
   return JSON.stringify({ url: normalizedUrl, count: mapped.length, cookies: mapped }, null, 2);
 }
 
-async function getStorageForTool(args = {}) {
+async function getStorageForTool(call, args = {}) {
   const type = String(args.type || "all").toLowerCase();
   const keys = Array.isArray(args.keys) ? args.keys.map(String) : null;
-  const result = await runScriptInActiveTab((input) => {
+  const result = await runScriptInActiveTab(call, (input) => {
     function dump(storage) {
       const out = {};
       for (let i = 0; i < storage.length; i += 1) {
@@ -1285,8 +1253,8 @@ async function getStorageForTool(args = {}) {
   return JSON.stringify(result, null, 2);
 }
 
-async function listScriptsInPage() {
-  const result = await runScriptInActiveTab(() => {
+async function listScriptsInPage(call) {
+  const result = await runScriptInActiveTab(call, () => {
     const scripts = [];
     const seen = new Set();
     document.querySelectorAll("script").forEach((el) => {
@@ -1315,13 +1283,13 @@ async function listScriptsInPage() {
 }
 
 // Return matching bundle snippets rather than entire minified files.
-async function searchScriptsInPage(args = {}) {
+async function searchScriptsInPage(call, args = {}) {
   const query = String(args.query || "");
   if (!query.trim()) return toolError("search_scripts", "missing_query", "search_scripts requires query.", { recoverable: false });
   const useRegex = args.regex === true;
   const maxMatches = Math.min(Math.max(Number(args.max_matches) || 30, 1), 200);
 
-  const result = await runScriptInActiveTab(async (input) => {
+  const result = await runScriptInActiveTab(call, async (input) => {
     const urls = new Set();
     document.querySelectorAll("script[src]").forEach((el) => { if (el.src) urls.add(el.src); });
     try {
@@ -1378,14 +1346,14 @@ async function searchScriptsInPage(args = {}) {
 
 // A click that downloads a file leaves no trace in the page, so the saved path
 // is only knowable through chrome.downloads.
-async function listDownloadsForTool(args = {}) {
+async function listDownloadsForTool(call, args = {}) {
   if (!chrome.downloads) {
     return toolError("list_downloads", "missing_permission", "The optional \"downloads\" permission is not granted. Grant it in Margin settings to list downloads.", { recoverable: false });
   }
   const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
   const query = { orderBy: ["-startTime"], limit };
   if (args.state) query.state = String(args.state);
-  const items = await chrome.downloads.search(query);
+  const items = await chromeCall(call, "downloads.search", () => chrome.downloads.search(query));
   const downloads = items.map((item) => ({
     id: item.id,
     filename: item.filename,
@@ -1402,47 +1370,27 @@ async function listDownloadsForTool(args = {}) {
 
 // DOM.setFileInputFiles is the only way to attach a file: the native picker is
 // an OS dialog no page or extension API can drive.
-async function setFileInputFilesViaDebugger(tool, selector, paths) {
-  const tabId = await getActiveTabId();
-  if (!tabId) throw new Error("No active tab in current window.");
-  const keepAttached = isNetworkCaptureActive(tabId);
-
-  return new Promise((resolve) => {
-    chrome.debugger.attach({ tabId }, "1.3", () => {
-      const err = chrome.runtime.lastError;
-      if (err && !err.message.includes("Already attached") && !err.message.includes("debugger is already attached")) {
-        resolve(toolError(tool, "debugger_attach_failed", `Could not attach the debugger: ${err.message}`));
-        return;
+async function setFileInputFilesViaDebugger(call, tabId, tool, selector, paths) {
+  return withDebugger(call, tabId, tool, async (command) => {
+    try {
+      const doc = await command("DOM.getDocument", {});
+      const nodeId = doc?.root?.nodeId;
+      if (!nodeId) throw new Error("The page document could not be read.");
+      const found = await command("DOM.querySelector", { nodeId, selector });
+      if (!found?.nodeId) {
+        return toolError(tool, "target_not_found", `The debugger found no element for selector "${selector}".`);
       }
-      const finish = (value) => {
-        if (keepAttached) { resolve(value); return; }
-        chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; resolve(value); });
-      };
-      const fail = (message) => finish(toolError(tool, "set_files_failed", message, {
+      await command("DOM.setFileInputFiles", { files: paths, nodeId: found.nodeId });
+      return toolOk(tool, `Attached ${paths.length} file(s) to the file input.`, { selector, files: paths });
+    } catch (err) {
+      return toolError(tool, "set_files_failed", err.message, {
         next_actions: [{ tool, reason: "Check that the paths are absolute and the target is a file input, then retry." }]
-      }));
-
-      chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {}, (doc) => {
-        if (chrome.runtime.lastError) { fail(chrome.runtime.lastError.message); return; }
-        const rootNodeId = doc?.root?.nodeId;
-        if (!rootNodeId) { fail("The page document could not be read."); return; }
-        chrome.debugger.sendCommand({ tabId }, "DOM.querySelector", { nodeId: rootNodeId, selector }, (found) => {
-          if (chrome.runtime.lastError) { fail(chrome.runtime.lastError.message); return; }
-          if (!found?.nodeId) {
-            finish(toolError(tool, "target_not_found", `The debugger found no element for selector "${selector}".`));
-            return;
-          }
-          chrome.debugger.sendCommand({ tabId }, "DOM.setFileInputFiles", { files: paths, nodeId: found.nodeId }, () => {
-            if (chrome.runtime.lastError) { fail(chrome.runtime.lastError.message); return; }
-            finish(toolOk(tool, `Attached ${paths.length} file(s) to the file input.`, { selector, files: paths }));
-          });
-        });
       });
-    });
+    }
   });
 }
 
-async function setFileInputForTool(args = {}) {
+async function setFileInputForTool(call, args = {}) {
   const tool = "set_file_input";
   if (!args.uid && !args.selector && !args.find_text) {
     return toolError(tool, "missing_target", "set_file_input requires uid, selector, or find_text.", { recoverable: false });
@@ -1452,7 +1400,9 @@ async function setFileInputForTool(args = {}) {
     return toolError(tool, "missing_paths", "set_file_input requires paths, a non-empty array of absolute file paths.", { recoverable: false });
   }
 
-  const located = await interactWithElement(tool, { uid: args.uid, selector: args.selector, find_text: args.find_text, role: args.role }, "locate");
+  const tabId = await getActiveTabId(call);
+  if (!tabId) throw new Error("No active tab in current window.");
+  const located = await interactWithElement(call, tool, { uid: args.uid, selector: args.selector, find_text: args.find_text, role: args.role }, "locate", tabId);
   if (located.ok !== true) return located;
   const target = located.data?.target || {};
   try {
@@ -1465,42 +1415,46 @@ async function setFileInputForTool(args = {}) {
     if (target.enabled === false) {
       return toolError(tool, "target_disabled", "Element exists but is disabled.", { target });
     }
-    return await setFileInputFilesViaDebugger(tool, target.locate_selector || target.selector, paths);
+    return await setFileInputFilesViaDebugger(call, tabId, tool, target.locate_selector || target.selector, paths);
   } finally {
-    // The stamp is a one-shot handle; it must not survive the call either way.
+    // Remove the one-shot stamp even on cancellation.
     try {
-      await runScriptInActiveTab(() => {
-        document.querySelectorAll("[data-margin-locate]").forEach((node) => node.removeAttribute("data-margin-locate"));
-      });
+      await runScriptInActiveTab(cleanupContext(call), (selector) => {
+        document.querySelectorAll("[data-margin-locate]").forEach((node) => {
+          if (`[data-margin-locate="${node.getAttribute("data-margin-locate")}"]` === selector) {
+            node.removeAttribute("data-margin-locate");
+          }
+        });
+      }, [target.locate_selector], { targetTab: tabId, injectionDeadline: Date.now() + 2000 });
     } catch {}
   }
 }
 
-export async function executePageTool(name, args = {}) {
+export async function executePageTool(name, args = {}, call) {
   try {
     switch (name) {
       case "get_active_tab": {
-        const tab = await getActiveTabInfo();
+        const tab = await getActiveTabInfo(call);
         if (!tab) return toolError(name, "no_active_tab", "No active tab found.", { recoverable: false });
         return JSON.stringify(tab, null, 2);
       }
 
       case "list_tabs": {
-        const tabs = await listOpenTabs();
+        const tabs = await listOpenTabs(call);
         return JSON.stringify(tabs, null, 2);
       }
 
       case "navigate": {
         if (!args.url) return toolError(name, "missing_url", "navigate requires url.", { recoverable: false });
-        return await navigateTab(args);
+        return await navigateTab(call, args);
       }
 
       case "switch_tab": {
-        return await switchToTab(args);
+        return await switchToTab(call, args);
       }
 
       case "take_snapshot": {
-        const snapshot = await takePageSnapshot(args);
+        const snapshot = await takePageSnapshot(call, args);
         if (snapshot?.ok === false) {
           return toolError("take_snapshot", snapshot.error_code, snapshot.message, {
             next_actions: [{ tool: "take_snapshot", reason: "Retry without scope to see what the page contains." }]
@@ -1510,7 +1464,7 @@ export async function executePageTool(name, args = {}) {
       }
 
       case "get_dom": {
-        const domResult = await runScriptInActiveTab(() => {
+        const domResult = await runScriptInActiveTab(call, () => {
           const bodyText = document.body ? document.body.innerText : "";
           const outerHtml = document.documentElement ? document.documentElement.outerHTML : "";
           return {
@@ -1530,21 +1484,21 @@ ${domResult.outerHtml}
       }
 
       case "take_screenshot": {
-        const tabId = await getActiveTabId();
+        const tabId = await getActiveTabId(call);
         if (!tabId) return toolError(name, "no_active_tab", "No active tab found to capture.", { recoverable: false });
         let tab;
         try {
-          tab = await chrome.tabs.get(tabId);
+          tab = await chromeCall(call, "tabs.get", () => chrome.tabs.get(tabId));
         } catch {
           return toolError(name, "tab_gone", "Target tab is no longer available.", { recoverable: false });
         }
         let screenshotDataUrl;
         let note = "Screenshot captured successfully.";
         if (tab.active) {
-          screenshotDataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+          screenshotDataUrl = await chromeCall(call, "tabs.captureVisibleTab", () => chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }));
         } else {
           // A latched background tab requires debugger capture.
-          screenshotDataUrl = await captureTabViaDebugger(tabId);
+          screenshotDataUrl = await captureTabViaDebugger(call, tabId);
           note = "Screenshot captured from latched (background) tab.";
         }
         return {
@@ -1557,16 +1511,16 @@ ${domResult.outerHtml}
         if (!args.uid && !args.selector && !args.find_text) {
           return toolError("click_element", "missing_target", "click_element requires uid, selector, or find_text.", { recoverable: false });
         }
-        return await interactWithElement("click_element", args, "click");
+        return await interactWithElement(call, "click_element", args, "click");
       }
 
       case "scroll_page": {
-        return await interactWithElement("scroll_page", args, "scroll");
+        return await interactWithElement(call, "scroll_page", args, "scroll");
       }
 
       case "type_text": {
         if (!args.uid && !args.selector && !args.find_text) {
-          const focused = await runScriptInActiveTab((text, submitKey) => {
+          const focused = await runScriptInActiveTab(call, (text, submitKey) => {
             const el = document.activeElement;
             if (!el || el === document.body) return { ok: false, error_code: "no_focused_input", message: "No focused input is available." };
             const value = String(text || "");
@@ -1614,16 +1568,16 @@ ${domResult.outerHtml}
             return { ok: true, tag: el.tagName, submitKey };
           }, [args.text, args.submitKey || ""]);
           if (!focused?.ok) return toolError("type_text", focused?.error_code || "no_focused_input", focused?.message || "No focused input is available.");
-          return await maybeAttachSnapshot(toolOk("type_text", "Typed into focused element.", focused), args);
+          return await maybeAttachSnapshot(call, toolOk("type_text", "Typed into focused element.", focused), args);
         }
-        return await interactWithElement("type_text", { ...args, value: args.text }, "type");
+        return await interactWithElement(call, "type_text", { ...args, value: args.text }, "type");
       }
 
       case "fill_element": {
         if (!args.uid && !args.selector && !args.find_text) {
           return toolError("fill_element", "missing_target", "fill_element requires uid, selector, or find_text.", { recoverable: false });
         }
-        return await interactWithElement("fill_element", args, "fill");
+        return await interactWithElement(call, "fill_element", args, "fill");
       }
 
       case "fill_form": {
@@ -1632,7 +1586,7 @@ ${domResult.outerHtml}
         }
         const results = [];
         for (const element of args.elements) {
-          const result = await interactWithElement("fill_element", element, "fill");
+          const result = await interactWithElement(call, "fill_element", element, "fill");
           results.push(result);
           if (!result.ok) break;
         }
@@ -1643,27 +1597,27 @@ ${domResult.outerHtml}
             next_actions: failed.next_actions
           });
         }
-        return await maybeAttachSnapshot(toolOk("fill_form", `Filled ${results.length} form field(s).`, { results }), args);
+        return await maybeAttachSnapshot(call, toolOk("fill_form", `Filled ${results.length} form field(s).`, { results }), args);
       }
 
       case "hover_element": {
         if (!args.uid && !args.selector && !args.find_text) {
           return toolError("hover_element", "missing_target", "hover_element requires uid, selector, or find_text.", { recoverable: false });
         }
-        return await interactWithElement("hover_element", args, "hover");
+        return await interactWithElement(call, "hover_element", args, "hover");
       }
 
       case "press_key": {
-        return await pressKeyInActiveTab(args);
+        return await pressKeyInActiveTab(call, args);
       }
 
       case "wait_for": {
-        return await waitForPageState(args);
+        return await waitForPageState(call, args);
       }
 
       case "run_js": {
         if (!args.code) return toolError(name, "missing_code", "run_js requires code.", { recoverable: false });
-        const result = await runJsViaDebugger("run_js", String(args.code));
+        const result = await runJsViaDebugger(call, "run_js", String(args.code));
         if (result?.ok === false && String(result.message).includes("Illegal return statement")) {
           return toolError("run_js", "illegal_return", result.message, {
             next_actions: [{ tool: "evaluate_script", reason: "Use evaluate_script with a function body instead of top-level return." }]
@@ -1684,35 +1638,35 @@ ${domResult.outerHtml}
       }
 
       case "evaluate_script": {
-        return await evaluateScriptFunction(args);
+        return await evaluateScriptFunction(call, args);
       }
 
       case "http_request": {
-        return await httpRequestViaPage(args);
+        return await httpRequestViaPage(call, args);
       }
 
       case "get_cookies": {
-        return await getCookiesForTool(args);
+        return await getCookiesForTool(call, args);
       }
 
       case "get_storage": {
-        return await getStorageForTool(args);
+        return await getStorageForTool(call, args);
       }
 
       case "list_scripts": {
-        return await listScriptsInPage();
+        return await listScriptsInPage(call);
       }
 
       case "search_scripts": {
-        return await searchScriptsInPage(args);
+        return await searchScriptsInPage(call, args);
       }
 
       case "list_downloads": {
-        return await listDownloadsForTool(args);
+        return await listDownloadsForTool(call, args);
       }
 
       case "set_file_input": {
-        return await setFileInputForTool(args);
+        return await setFileInputForTool(call, args);
       }
 
       case "start_network_capture":
@@ -1720,12 +1674,12 @@ ${domResult.outerHtml}
       case "get_network_logs":
       case "get_network_log_detail":
       case "clear_network_logs": {
-        const tabId = await getActiveTabId();
-        return await executeNetworkTool(name, args, tabId);
+        const tabId = await getActiveTabId(call);
+        return await executeNetworkTool(name, args, tabId, call);
       }
 
       case "list_authenticator_domains": {
-        const keys = await getAuthenticatorKeyMap();
+        const keys = await getAuthenticatorKeyMap(call);
         return JSON.stringify({
           domains: Object.keys(keys).sort(),
           count: Object.keys(keys).length
@@ -1733,7 +1687,7 @@ ${domResult.outerHtml}
       }
 
       case "get_authenticator_code": {
-        const minted = await mintAuthenticatorCodeForActiveTab(name);
+        const minted = await mintAuthenticatorCodeForActiveTab(call, name);
         if (minted.error) return minted.error;
         return JSON.stringify({
           domain: minted.domain,
@@ -1750,11 +1704,11 @@ ${domResult.outerHtml}
       case "fill_secret": {
         const uid = String(args.uid || "").trim();
         if (!uid) return toolError(name, "missing_target", "fill_secret requires uid.", { recoverable: false });
-        const minted = await mintAuthenticatorCodeForActiveTab(name);
+        const minted = await mintAuthenticatorCodeForActiveTab(call, name);
         if (minted.error) return minted.error;
         // Only uid + value are forwarded, so include_snapshot cannot ride along
         // and capture the filled field's value in a snapshot.
-        const result = await interactWithElement(name, { uid, value: minted.token.code }, "fill");
+        const result = await interactWithElement(call, name, { uid, value: minted.token.code }, "fill");
         if (result.ok !== true) {
           if (result.error_code === "value_not_applied") {
             // The shared fill path echoes the field's kept value on mismatch;
@@ -1807,7 +1761,7 @@ export function formatToolResultForMcp(result) {
 export function fitResultToBridge(message, maxBytes, toolName) {
   const json = JSON.stringify(message);
   const byteLength = new TextEncoder().encode(json).byteLength;
-  if (byteLength <= maxBytes) return { json };
+  if (byteLength <= maxBytes) return { json, byteLength };
 
   const megabytes = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
   const hint = maxBytes === 1024 * 1024

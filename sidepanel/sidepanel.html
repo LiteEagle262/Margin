@@ -458,7 +458,7 @@
               <pre id="mcp-bridge-config-snippet" class="mcp-bridge-snippet"></pre>
               <button type="button" id="copy-mcp-bridge-config-btn" class="text-btn">Copy MCP config</button>
             </details>
-            <span class="help-text">Add the config above to your MCP client &mdash; it runs the published server via <code>npx</code>, no checkout needed. Keep the Margin side panel open: browser tools run in the panel, so calls fail while it is closed.</span>
+            <span class="help-text">Add the config above to your MCP client &mdash; it runs the published server via <code>npx</code>, no checkout needed. Keep Chrome open while tools run. You can close the side panel.</span>
           </div>
 
           <div class="form-group mcp-bridge-section">
@@ -472,6 +472,16 @@
             </label>
             <span class="help-text" id="loom-bridge-status-text">Off</span>
             <span class="help-text">Loom gets the tools you turn on under Tool Access. It uses its own connection, separate from the MCP Server Connector above.</span>
+            <label class="mcp-bridge-toggle">
+              <input type="checkbox" id="bridge-tracing" disabled>
+              Record bridge diagnostic trace
+            </label>
+            <span class="help-text" id="bridge-trace-status">Last 24 calls per bridge in worker memory. Each peer can read its own timings. Turning this off clears the trace.</span>
+            <details id="bridge-trace" class="mcp-bridge-setup" hidden>
+              <summary>View trace</summary>
+              <button type="button" id="bridge-trace-refresh" class="text-btn">Refresh trace</button>
+              <pre class="mcp-bridge-snippet" id="bridge-trace-output" tabindex="0"></pre>
+            </details>
           </div>
 
           <div class="form-group mcp-bridge-section">

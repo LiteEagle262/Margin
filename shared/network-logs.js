@@ -1,3 +1,4 @@
+import { attachDebugger, debuggerCommand, detachDebugger, chromeCall } from "./browser-call.js";
 import { normalizeNetworkCaptureSettings } from "./settings-schema.js";
 import { SENSITIVE_FIELD_RE, redactUrlSecrets } from "./redact-url.js";
 
@@ -122,35 +123,6 @@ function truncateText(text, maxLength) {
 
 function isProbablyTextBody(mimeType = "") {
   return BODY_TEXT_MIME_RE.test(String(mimeType || "").toLowerCase());
-}
-
-function attachDebuggerToTab(tabId) {
-  if (!chrome.debugger?.attach) {
-    return Promise.reject(new Error("Chrome debugger access is unavailable. Reload Margin after granting its required permissions."));
-  }
-  return new Promise((resolve, reject) => {
-    chrome.debugger.attach({ tabId }, "1.3", () => {
-      const err = chrome.runtime.lastError;
-      if (err && !err.message.includes("Already attached") && !err.message.includes("debugger is already attached")) {
-        reject(new Error(err.message));
-        return;
-      }
-      const state = getTabNetworkState(tabId);
-      state.attached = true;
-      state.lastError = "";
-      resolve();
-    });
-  });
-}
-
-function sendDebuggerCommand(tabId, method, params = {}) {
-  return new Promise((resolve, reject) => {
-    chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
-      const err = chrome.runtime.lastError;
-      if (err) reject(new Error(err.message));
-      else resolve(result);
-    });
-  });
 }
 
 function decodeResponseBody(bodyResult, mimeType = "") {
@@ -328,7 +300,7 @@ async function persistNetworkState() {
   }
 }
 
-async function clearPersistedNetworkState(tabId = null) {
+async function clearPersistedNetworkState(tabId = null, call) {
   if (tabId == null) {
     await chrome.storage.session.remove(NETWORK_STORAGE_KEY);
     return;
@@ -338,7 +310,7 @@ async function clearPersistedNetworkState(tabId = null) {
     const snapshot = stored[NETWORK_STORAGE_KEY];
     if (!snapshot?.tabs) return;
     delete snapshot.tabs[String(tabId)];
-    await chrome.storage.session.set({ [NETWORK_STORAGE_KEY]: snapshot });
+    await chromeCall(call, "storage.session.set", () => chrome.storage.session.set({ [NETWORK_STORAGE_KEY]: snapshot }));
   } catch {}
 }
 
@@ -576,25 +548,23 @@ chrome.debugger?.onDetach?.addListener((source, reason) => {
   state.lastError = reason || "";
 });
 
-async function enableNetworkCapture(tabId, mode = "manual") {
+async function enableNetworkCapture(tabId, mode = "manual", call) {
   if (!tabId) throw new Error("No active tab in current window.");
   await hydrateNetworkState();
+  call?.check();
   const state = getTabNetworkState(tabId);
 
   if (!state.capturing) {
-    await attachDebuggerToTab(tabId);
+    await attachDebugger(call, tabId);
+    state.attached = true;
     try {
-      await sendDebuggerCommand(tabId, "Network.enable", {
+      await debuggerCommand(call, tabId, "Network.enable", {
         maxPostDataSize: MAX_BODY_LENGTH
       });
+      call?.check();
     } catch (error) {
       state.attached = false;
-      await new Promise((resolve) => {
-        chrome.debugger.detach({ tabId }, () => {
-          void chrome.runtime.lastError;
-          resolve();
-        });
-      });
+      await detachDebugger(tabId, call);
       state.lastError = error.message;
       throw error;
     }
@@ -607,8 +577,8 @@ async function enableNetworkCapture(tabId, mode = "manual") {
   return state;
 }
 
-async function startNetworkCapture(tabId, options = {}) {
-  const state = await enableNetworkCapture(tabId, options.mode || "manual");
+async function startNetworkCapture(tabId, options = {}, call) {
+  const state = await enableNetworkCapture(tabId, options.mode || "manual", call);
   if (options.mode === "auto") {
     return "Network auto-capture is active for the latched tab.";
   }
@@ -618,24 +588,20 @@ async function startNetworkCapture(tabId, options = {}) {
   return "Network capture started on the active tab. Reload or interact with the page, then use get_network_logs to inspect requests.";
 }
 
-async function detachIfUnused(tabId, state) {
+async function detachIfUnused(tabId, state, call) {
   if (state.manualCapture || state.autoCapture) {
     state.capturing = true;
     return;
   }
   state.capturing = false;
-  await new Promise((resolve) => {
-    chrome.debugger.detach({ tabId }, () => {
-      void chrome.runtime.lastError;
-      resolve();
-    });
-  });
+  await detachDebugger(tabId, call);
   state.attached = false;
 }
 
-async function stopNetworkCapture(tabId, options = {}) {
+async function stopNetworkCapture(tabId, options = {}, call) {
   if (!tabId) throw new Error("No active tab in current window.");
   await hydrateNetworkState();
+  call?.check();
   const state = getTabNetworkState(tabId);
   if (!state.capturing && !state.manualCapture && !state.autoCapture) {
     return "Network capture was not active on the current tab.";
@@ -647,7 +613,7 @@ async function stopNetworkCapture(tabId, options = {}) {
     state.manualCapture = false;
   }
 
-  await detachIfUnused(tabId, state);
+  await detachIfUnused(tabId, state, call);
   return options.mode === "auto" ? "Network auto-capture stopped." : "Network capture stopped.";
 }
 
@@ -811,30 +777,31 @@ async function getNetworkLogDetail(tabId, requestId) {
   return JSON.stringify(formatLogEntry(entry, true), null, 2);
 }
 
-async function clearNetworkLogs(tabId) {
+async function clearNetworkLogs(tabId, call) {
   await hydrateNetworkState();
+  call?.check();
   const state = getTabNetworkState(tabId);
   state.entries = [];
   state.requestMap.clear();
   state.publicIdMap.clear();
-  await clearPersistedNetworkState(tabId);
+  await clearPersistedNetworkState(tabId, call);
   return "Network logs cleared for the active tab.";
 }
 
-export async function executeNetworkTool(name, args = {}, tabId) {
+export async function executeNetworkTool(name, args = {}, tabId, call) {
   try {
     switch (name) {
       case "start_network_capture":
-        return await startNetworkCapture(tabId);
+        return await startNetworkCapture(tabId, {}, call);
       case "stop_network_capture":
-        return await stopNetworkCapture(tabId);
+        return await stopNetworkCapture(tabId, {}, call);
       case "get_network_logs":
         return await getNetworkLogs(tabId, args);
       case "get_network_log_detail":
         if (!args.request_id) return "Error: get_network_log_detail requires request_id.";
         return await getNetworkLogDetail(tabId, args.request_id);
       case "clear_network_logs":
-        return await clearNetworkLogs(tabId);
+        return await clearNetworkLogs(tabId, call);
       default:
         return null;
     }

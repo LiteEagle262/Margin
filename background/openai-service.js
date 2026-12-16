@@ -1,3 +1,4 @@
+import { startWorkerKeepalive } from "./worker-lifetime.js";
 import {
   OPENAI_ACCESS_STORAGE_KEY,
   OPENAI_AUTH_STORAGE_KEY,
@@ -24,7 +25,6 @@ const MAX_MODEL_CATALOG_BYTES = 2 * 1024 * 1024;
 const RESPONSE_TIMEOUT_MS = 15 * 60 * 1000;
 const MODEL_CATALOG_TIMEOUT_MS = 10 * 1000;
 const TOKEN_EXPIRY_MARGIN_MS = 60 * 1000;
-const WORKER_KEEPALIVE_INTERVAL_MS = 20 * 1000;
 const MAX_DEVICE_POLL_BACKOFF_MS = 60 * 1000;
 
 let refreshPromise = null;
@@ -472,15 +472,6 @@ function safePost(port, message) {
   try {
     port.postMessage(message);
   } catch {}
-}
-
-function startWorkerKeepalive() {
-  return setInterval(() => {
-    try {
-      const result = chrome.runtime.getPlatformInfo();
-      result?.catch?.(() => {});
-    } catch {}
-  }, WORKER_KEEPALIVE_INTERVAL_MS);
 }
 
 export function handleOpenAIResponsePort(port) {

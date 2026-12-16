@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  bootWorker,
   createBackgroundChrome,
   createFakeBridgeNetwork,
   createFakeNativeRuntime,
@@ -124,4 +125,26 @@ test("switching Loom off closes only the Loom connection", async () => {
   env.changeLocal({ mcpBridge: { enabled: false, port: 9229, token: "manual-token" } });
   await sleep(20);
   assert.equal(network.openSockets().length, 0);
+});
+
+test("v1-only MCP and Loom peers can both register and run tools after a v2 hello", async (t) => {
+  const legacy = createFakeBridgeNetwork();
+  const manual = legacy.listen(9229, "manual-token", { v1Only: true });
+  const { server: loom } = await bootWorker(t, {
+    network: legacy,
+    local: { mcpBridge: { enabled: true, port: 9229, token: "manual-token" } },
+    serverOptions: { v1Only: true }
+  });
+  await waitFor(() => manual.flags.length === 1);
+  for (const server of [manual, loom]) {
+    const [hello, register] = server.frames;
+    assert.equal(hello.handshake, 2);
+    assert.equal(register.type, "register");
+    assert.equal(server.registered.length, 1);
+    const [socket] = server.registered;
+    assert.equal(socket.v2, false);
+    const reply = await callTool(server, socket, "legacy", "list_tabs");
+    assert.equal(reply.id, "legacy");
+    assert.equal(reply.result.isError, false);
+  }
 });

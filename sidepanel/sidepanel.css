@@ -2964,6 +2964,12 @@ button {
   margin-bottom: 7px;
 }
 
+#bridge-trace-output {
+  max-height: 24rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .mcp-bridge-snippet {
   background: var(--bg-field);
   border: 1px solid var(--border);

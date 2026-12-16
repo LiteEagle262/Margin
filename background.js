@@ -7,6 +7,8 @@ import {
 } from "./shared/settings-schema.js";
 import { createBridgeConnection } from "./background/bridge-connection.js";
 import { randomHex } from "./shared/bridge-handshake.js";
+import { createBridgeLifetime } from "./background/worker-lifetime.js";
+import { createBridgeTrace } from "./background/bridge-trace.js";
 import { askLoomHost, createLoomLink } from "./background/loom-link.js";
 import {
   cancelOpenAIDeviceAuthorization,
@@ -30,12 +32,26 @@ import { BATCH_TOOL_NAME, runBatch } from "./shared/batch-core.js";
 // a failed loopback connect every 5s is negligible.
 const RECONNECT_BASE_DELAY_MS = 750;
 const RECONNECT_MAX_DELAY_MS = 5000;
-const KEEPALIVE_ALARM = "margin-bridge-keepalive";
+// Preserve the installed alarm name. Bridge work never waits on alarms.
+const RECOVERY_ALARM = "margin-bridge-keepalive";
 // Asks the Loom host again while not connected: twice in the first minute
 // after the worker starts, then every 5 minutes.
 const LOOM_RETRY_ALARM = "margin-loom-retry";
 const LOOM_EARLY_RETRY_WINDOW_MS = 60 * 1000;
 const workerStartedAt = Date.now();
+const workerId = randomHex(16);
+const loomTrace = createBridgeTrace(workerId, BUILT_IN_TOOL_NAMES);
+const manualTrace = createBridgeTrace(workerId, BUILT_IN_TOOL_NAMES);
+
+function setBridgeTracing(enabled) {
+  loomTrace.setEnabled(enabled);
+  manualTrace.setEnabled(enabled);
+}
+
+// A local diagnostic preference, kept out of settings imports and exports.
+const tracingReady = chrome.storage.local.get(["bridgeTracing"])
+  .then(({ bridgeTracing }) => setBridgeTracing(bridgeTracing))
+  .catch(() => setBridgeTracing(false));
 
 // Keep extension secrets inaccessible to any future content script.
 if (chrome.storage.local.setAccessLevel) {
@@ -70,7 +86,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   await loadWebSearchConfig();
   await syncNetworkAutoCaptureFromStorage();
   scheduleMcpBridgeConnection();
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms.create(RECOVERY_ALARM, { periodInMinutes: 0.5 });
   await startLoomLink();
 });
 
@@ -85,6 +101,7 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
+  if (changes.bridgeTracing) setBridgeTracing(changes.bridgeTracing.newValue);
   if (changes.mcpBridge) {
     bridgeConfig = normalizeMcpBridgeSettings(changes.mcpBridge.newValue);
     scheduleMcpBridgeConnection(true);
@@ -114,7 +131,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     }
     return;
   }
-  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (alarm.name !== RECOVERY_ALARM) return;
   manualBridge.ensureConnected();
   pollOpenAIDeviceAuthorization().catch(() => {});
 });
@@ -211,6 +228,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }).catch((err) => {
       sendResponse({ ok: false, error: err.message });
     });
+    return true;
+  }
+
+  if (message?.type === "bridge/get-trace") {
+    tracingReady.then(() => sendResponse({ loom: loomTrace.read(), manual: manualTrace.read() }));
     return true;
   }
 
@@ -347,7 +369,8 @@ let bridgeBadgeCount = 0;
 function recordToolJournalEntry({ surface, tool, args, outcome }) {
   const ts = Date.now();
   toolJournalWriteChain = toolJournalWriteChain.then(async () => {
-    const host = await resolveActiveTabHost();
+    // After a disconnect even the active tab may belong to another request.
+    const host = outcome === "unknown" ? "" : await resolveActiveTabHost();
     const entry = buildJournalEntry({ ts, surface, tool, host, args, outcome });
     const stored = await chrome.storage.local.get(["toolJournal"]);
     await chrome.storage.local.set({ toolJournal: appendJournalEntry(stored.toolJournal, entry) });
@@ -504,58 +527,56 @@ function isBatchActionEnabled(tool) {
   return isStoredToolEnabled(tool);
 }
 
-// The bridge has no agent run, so the in-chat tool budget and loop guards do
-// not apply here — only the per-action access gate does.
-function runBridgeBatch(args, surface) {
+// A lost socket or deadline can leave a submitted action without a Chrome
+// callback. Close its audit entry once and ignore any late return value.
+async function journalBridgeAction(call, surface, tool, args, run) {
+  call.check();
+  const record = (outcome) => recordToolJournalEntry({ surface, tool, args, outcome });
+  const interrupted = () => record("unknown");
+  call.signal.addEventListener("abort", interrupted, { once: true });
+  try {
+    const result = await run();
+    call.check();
+    record(journalOutcome(result));
+    return result;
+  } catch (err) {
+    if (!call.signal.aborted) record("error");
+    throw err;
+  } finally {
+    call.signal.removeEventListener("abort", interrupted);
+  }
+}
+
+// Journal individual actions as well as the batch. The in-chat budget and
+// loop guards do not apply here, only the per-action access gate.
+function runBridgeBatch(args, surface, call) {
   return runBatch(args, {
-    // Each action is journaled individually. Calling executePageTool here skips
-    // the "page-tool" message handler that normally records them, and a lone
-    // browser_batch entry would leave the audit trail without the actions.
-    runTool: async (tool, toolArgs) => {
-      try {
-        const result = await executePageTool(tool, toolArgs);
-        recordToolJournalEntry({ surface, tool, args: toolArgs, outcome: journalOutcome(result) });
-        return result;
-      } catch (err) {
-        recordToolJournalEntry({ surface, tool, args: toolArgs, outcome: "error" });
-        throw err;
-      }
-    },
+    call,
+    runTool: (tool, toolArgs) => journalBridgeAction(call, surface, tool, toolArgs,
+      () => executePageTool(tool, toolArgs, call)),
     isToolEnabled: isBatchActionEnabled
   });
 }
 
-async function runBridgePageTool(message, surface) {
+function runBridgePageTool(message, surface, call) {
   const args = message.arguments || {};
-  try {
-    const result = message.name === BATCH_TOOL_NAME
-      ? await runBridgeBatch(args, surface)
-      : await executePageTool(message.name, args);
-    recordToolJournalEntry({ surface, tool: message.name, args, outcome: journalOutcome(result) });
-    return result;
-  } catch (err) {
-    recordToolJournalEntry({ surface, tool: message.name, args, outcome: "error" });
-    throw err;
-  }
+  return journalBridgeAction(call, surface, message.name, args, () =>
+    message.name === BATCH_TOOL_NAME
+      ? runBridgeBatch(args, surface, call)
+      : executePageTool(message.name, args, call));
 }
 
-// Bridge web searches run entirely in the background, so this is the only
-// place they can be journaled — they never reach executePageTool.
-async function runBridgeWebSearch(message, surface) {
+function runBridgeWebSearch(message, surface, call) {
   const args = message.arguments || {};
-  try {
-    const result = await executeWebSearchTool(message.name, args, webSearchConfig);
-    recordToolJournalEntry({ surface, tool: message.name, args, outcome: journalOutcome(result) });
-    return result;
-  } catch (err) {
-    recordToolJournalEntry({ surface, tool: message.name, args, outcome: "error" });
-    throw err;
-  }
+  return journalBridgeAction(call, surface, message.name, args,
+    () => executeWebSearchTool(message.name, args, webSearchConfig, call));
 }
 
 // Both bridges run calls through here, so Tool Access gates them the same way.
-async function handleBridgeToolCall(message, surface) {
+async function handleBridgeToolCall(message, surface, call) {
   await toolAccessReady;
+  call.check();
+  call.trace?.mark("access.ready");
   if (!isStoredToolEnabled(message.name)) {
     return {
       content: [{ type: "text", text: `Tool "${message.name}" is disabled in Margin settings.` }],
@@ -563,9 +584,10 @@ async function handleBridgeToolCall(message, surface) {
     };
   }
   try {
+    call.trace?.mark("executor.enter");
     return WEB_SEARCH_TOOL_NAMES.has(message.name)
-      ? formatToolResultForMcp(await runBridgeWebSearch(message, surface))
-      : formatToolResultForMcp(await runBridgePageTool(message, surface));
+      ? formatToolResultForMcp(await runBridgeWebSearch(message, surface, call))
+      : formatToolResultForMcp(await runBridgePageTool(message, surface, call));
   } catch (err) {
     return {
       content: [{ type: "text", text: err.message || String(err) }],
@@ -575,6 +597,7 @@ async function handleBridgeToolCall(message, surface) {
 }
 
 const bridgeConnectionOptions = {
+  lifetime: createBridgeLifetime(),
   buildFeatureFlags: buildBridgeFeatureFlags,
   fitResult: fitResultToBridge,
   getVersion: () => chrome.runtime.getManifest().version
@@ -583,8 +606,9 @@ const bridgeConnectionOptions = {
 // The user's own MCP bridge (Claude Code, Cursor, ...), set up in Settings.
 const manualBridge = createBridgeConnection({
   ...bridgeConnectionOptions,
+  trace: manualTrace,
   getTarget: () => bridgeConfig,
-  handleToolCall: (message) => handleBridgeToolCall(message, "bridge"),
+  handleToolCall: (message, call) => handleBridgeToolCall(message, "bridge", call),
   baseDelayMs: RECONNECT_BASE_DELAY_MS,
   maxDelayMs: RECONNECT_MAX_DELAY_MS
 });
@@ -595,7 +619,8 @@ const loomLink = createLoomLink({
   isEnabled: () => loomConfig.enabled,
   connectionOptions: {
     ...bridgeConnectionOptions,
-    handleToolCall: (message) => handleBridgeToolCall(message, "loom")
+    trace: loomTrace,
+    handleToolCall: (message, call) => handleBridgeToolCall(message, "loom", call)
   },
   log: (text) => console.debug(`Margin: ${text}`)
 });
@@ -624,12 +649,13 @@ async function startLoomLink() {
   applyLoomConfig();
 }
 
-loadMcpBridgeConfig().then(() => {
+// A cold worker has no previous catalog or pending calls. Read the stored
+// permissions before either fresh socket can advertise the default tools.
+const catalogReady = Promise.all([loadToolAccessConfig(), loadWebSearchConfig()]);
+Promise.all([loadMcpBridgeConfig(), catalogReady]).then(() => {
   scheduleMcpBridgeConnection();
-  chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  chrome.alarms.create(RECOVERY_ALARM, { periodInMinutes: 0.5 });
 });
 
-loadToolAccessConfig();
-loadWebSearchConfig();
 syncNetworkAutoCaptureFromStorage();
-startLoomLink();
+catalogReady.then(startLoomLink);

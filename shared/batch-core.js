@@ -95,6 +95,7 @@ function describeActionResult(result, limit) {
 }
 
 async function runAction(deps, tool, toolArgs) {
+  deps.call?.check();
   let result;
   try {
     result = await deps.runTool(tool, toolArgs);
@@ -107,6 +108,7 @@ async function runAction(deps, tool, toolArgs) {
       message: err?.message || String(err)
     };
   }
+  deps.call?.check();
   return deps.observeResult ? (deps.observeResult(tool, toolArgs, result) || result) : result;
 }
 
@@ -133,6 +135,7 @@ export async function runBatch(args = {}, deps = {}) {
   let halted = "";
 
   for (let index = 0; index < actions.length; index += 1) {
+    deps.call?.check();
     const action = actions[index] && typeof actions[index] === "object" ? actions[index] : {};
     const tool = String(action.tool || "");
 
