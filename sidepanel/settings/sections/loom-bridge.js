@@ -70,76 +70,7 @@ function renderLoomBridgeSettings() {
   syncLoomBridgeStatusPolling();
 }
 
-export function formatBridgeTrace(traces) {
-  const rows = [];
-  for (const [bridge, trace] of Object.entries(traces)) {
-    for (const event of trace.events) rows.push({ bridge, ...event });
-    for (const { generation, callId, tool, events } of trace.calls) {
-      for (const event of events) rows.push({ bridge, generation, callId, tool, ...event });
-    }
-  }
-  const lines = [`Worker ${traces.loom.workerId}`, "Elapsed ms since worker start"];
-  for (const row of rows.sort((a, b) => a.at - b.at)) {
-    const { at, bridge, generation, callId, tool, event, ...fields } = row;
-    const extras = Object.entries(fields).map(([key, value]) => `${key}=${value}`);
-    lines.push([`${at.toFixed(2)} ${bridge} #${generation}`, callId, tool, event, ...extras]
-      .filter((value) => value != null).join(" "));
-  }
-  if (!rows.length) lines.push("No events recorded in this worker.");
-  return lines.join("\n");
-}
-
-async function initBridgeTrace() {
-  const toggle = document.getElementById("bridge-tracing");
-  if (!toggle) return;
-  const view = document.getElementById("bridge-trace");
-  const output = document.getElementById("bridge-trace-output");
-  const status = document.getElementById("bridge-trace-status");
-  const help = status.textContent;
-  function render(enabled) {
-    toggle.checked = enabled;
-    view.hidden = !enabled;
-    if (!enabled) {
-      view.open = false;
-      output.textContent = "";
-    }
-  }
-  async function refresh() {
-    if (!view.open || !toggle.checked) return;
-    try {
-      const traces = await chrome.runtime.sendMessage({ type: "bridge/get-trace" });
-      if (toggle.checked) output.textContent = formatBridgeTrace(traces);
-    } catch {
-      output.textContent = "Trace unavailable. Try refreshing.";
-    }
-  }
-  view.addEventListener("toggle", refresh);
-  document.getElementById("bridge-trace-refresh").addEventListener("click", refresh);
-  toggle.addEventListener("change", async (event) => {
-    event.stopPropagation();
-    toggle.disabled = true;
-    try {
-      await chrome.storage.local.set({ bridgeTracing: toggle.checked });
-      render(toggle.checked);
-      status.textContent = help;
-    } catch {
-      render(!toggle.checked);
-      status.textContent = "Could not save the diagnostic setting.";
-    } finally {
-      toggle.disabled = false;
-    }
-  });
-  try {
-    const stored = await chrome.storage.local.get(["bridgeTracing"]);
-    render(stored.bridgeTracing === true);
-    toggle.disabled = false;
-  } catch {
-    status.textContent = "Diagnostic setting unavailable.";
-  }
-}
-
 function initLoomBridgeSettings() {
-  initBridgeTrace();
   const enabledInput = document.getElementById("loom-bridge-enabled");
   enabledInput?.addEventListener("change", () => {
     settings.loomBridge = collectLoomBridgeFromUI();

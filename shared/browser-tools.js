@@ -1,4 +1,4 @@
-import { chromeCall, cleanupContext, attachDebugger, debuggerCommand, detachDebugger } from "./browser-call.js";
+import { chromeCall, attachDebugger, debuggerCommand, detachDebugger } from "./browser-call.js";
 import { isNetworkCaptureActive, executeNetworkTool } from "./network-logs.js";
 
 async function getLatchedTabRecord(call) {
@@ -268,7 +268,7 @@ async function withDebugger(call, tabId, tool, run) {
   try {
     return await run((method, params) => debuggerCommand(call, tabId, method, params));
   } finally {
-    if (!keepAttached) await detachDebugger(tabId, call);
+    if (!keepAttached) await detachDebugger(tabId);
   }
 }
 
@@ -1419,7 +1419,7 @@ async function setFileInputForTool(call, args = {}) {
   } finally {
     // Remove the one-shot stamp even on cancellation.
     try {
-      await runScriptInActiveTab(cleanupContext(call), (selector) => {
+      await runScriptInActiveTab(undefined, (selector) => {
         document.querySelectorAll("[data-margin-locate]").forEach((node) => {
           if (`[data-margin-locate="${node.getAttribute("data-margin-locate")}"]` === selector) {
             node.removeAttribute("data-margin-locate");
@@ -1761,7 +1761,7 @@ export function formatToolResultForMcp(result) {
 export function fitResultToBridge(message, maxBytes, toolName) {
   const json = JSON.stringify(message);
   const byteLength = new TextEncoder().encode(json).byteLength;
-  if (byteLength <= maxBytes) return { json, byteLength };
+  if (byteLength <= maxBytes) return { json };
 
   const megabytes = (bytes) => (bytes / (1024 * 1024)).toFixed(1);
   const hint = maxBytes === 1024 * 1024

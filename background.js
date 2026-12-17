@@ -8,7 +8,6 @@ import {
 import { createBridgeConnection } from "./background/bridge-connection.js";
 import { randomHex } from "./shared/bridge-handshake.js";
 import { createBridgeLifetime } from "./background/worker-lifetime.js";
-import { createBridgeTrace } from "./background/bridge-trace.js";
 import { askLoomHost, createLoomLink } from "./background/loom-link.js";
 import {
   cancelOpenAIDeviceAuthorization,
@@ -39,19 +38,6 @@ const RECOVERY_ALARM = "margin-bridge-keepalive";
 const LOOM_RETRY_ALARM = "margin-loom-retry";
 const LOOM_EARLY_RETRY_WINDOW_MS = 60 * 1000;
 const workerStartedAt = Date.now();
-const workerId = randomHex(16);
-const loomTrace = createBridgeTrace(workerId, BUILT_IN_TOOL_NAMES);
-const manualTrace = createBridgeTrace(workerId, BUILT_IN_TOOL_NAMES);
-
-function setBridgeTracing(enabled) {
-  loomTrace.setEnabled(enabled);
-  manualTrace.setEnabled(enabled);
-}
-
-// A local diagnostic preference, kept out of settings imports and exports.
-const tracingReady = chrome.storage.local.get(["bridgeTracing"])
-  .then(({ bridgeTracing }) => setBridgeTracing(bridgeTracing))
-  .catch(() => setBridgeTracing(false));
 
 // Keep extension secrets inaccessible to any future content script.
 if (chrome.storage.local.setAccessLevel) {
@@ -101,7 +87,6 @@ chrome.runtime.onStartup.addListener(async () => {
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
-  if (changes.bridgeTracing) setBridgeTracing(changes.bridgeTracing.newValue);
   if (changes.mcpBridge) {
     bridgeConfig = normalizeMcpBridgeSettings(changes.mcpBridge.newValue);
     scheduleMcpBridgeConnection(true);
@@ -228,11 +213,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }).catch((err) => {
       sendResponse({ ok: false, error: err.message });
     });
-    return true;
-  }
-
-  if (message?.type === "bridge/get-trace") {
-    tracingReady.then(() => sendResponse({ loom: loomTrace.read(), manual: manualTrace.read() }));
     return true;
   }
 
@@ -576,7 +556,6 @@ function runBridgeWebSearch(message, surface, call) {
 async function handleBridgeToolCall(message, surface, call) {
   await toolAccessReady;
   call.check();
-  call.trace?.mark("access.ready");
   if (!isStoredToolEnabled(message.name)) {
     return {
       content: [{ type: "text", text: `Tool "${message.name}" is disabled in Margin settings.` }],
@@ -584,7 +563,6 @@ async function handleBridgeToolCall(message, surface, call) {
     };
   }
   try {
-    call.trace?.mark("executor.enter");
     return WEB_SEARCH_TOOL_NAMES.has(message.name)
       ? formatToolResultForMcp(await runBridgeWebSearch(message, surface, call))
       : formatToolResultForMcp(await runBridgePageTool(message, surface, call));
@@ -606,7 +584,6 @@ const bridgeConnectionOptions = {
 // The user's own MCP bridge (Claude Code, Cursor, ...), set up in Settings.
 const manualBridge = createBridgeConnection({
   ...bridgeConnectionOptions,
-  trace: manualTrace,
   getTarget: () => bridgeConfig,
   handleToolCall: (message, call) => handleBridgeToolCall(message, "bridge", call),
   baseDelayMs: RECONNECT_BASE_DELAY_MS,
@@ -619,7 +596,6 @@ const loomLink = createLoomLink({
   isEnabled: () => loomConfig.enabled,
   connectionOptions: {
     ...bridgeConnectionOptions,
-    trace: loomTrace,
     handleToolCall: (message, call) => handleBridgeToolCall(message, "loom", call)
   },
   log: (text) => console.debug(`Margin: ${text}`)

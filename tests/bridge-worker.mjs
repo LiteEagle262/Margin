@@ -1,6 +1,6 @@
 // A real isolated JS worker. Termination drops all timers, sockets and
 // continuations without running a graceful shutdown path.
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort, threadId, workerData } from "node:worker_threads";
 import { createBackgroundChrome, createFakeBridgeNetwork, createFakeNativeRuntime, waitFor } from "./bridge-fakes.mjs";
 
 const network = createFakeBridgeNetwork();
@@ -9,7 +9,7 @@ const server = network.listen(port, "fixture");
 const nativeRuntime = createFakeNativeRuntime((host) => host.reply({ v: 1, port, token: "fixture" }));
 const { chrome } = createBackgroundChrome({
   nativeRuntime,
-  local: { bridgeTracing: true, toolAccess: { enabled: { take_snapshot: false } } }
+  local: { toolAccess: { enabled: { take_snapshot: false } } }
 });
 globalThis.WebSocket = network.WebSocket;
 globalThis.chrome = chrome;
@@ -26,9 +26,8 @@ WebSocket.prototype.send = function (json) {
 await import("../background.js");
 await Promise.all(chrome.runtime.onStartup.fire());
 await waitFor(() => server.flags.length > 0);
-const trace = await new Promise((resolve) => chrome.runtime.onMessage.fire({ type: "bridge/get-trace" }, {}, resolve));
 parentPort.postMessage({
-  type: "ready", workerId: trace.loom.workerId, asks: nativeRuntime.requests.length,
+  type: "ready", workerId: threadId, asks: nativeRuntime.requests.length,
   registrations: server.registered.length, catalogs: server.flags.length,
   tools: server.flags[0].tools.map(({ name }) => name)
 });

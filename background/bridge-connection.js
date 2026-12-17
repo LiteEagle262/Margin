@@ -21,7 +21,6 @@ export function createBridgeConnection({
   buildFeatureFlags,
   fitResult,
   getVersion,
-  trace = null,
   lifetime = null,
   refreshTarget = null,
   baseDelayMs = 750,
@@ -76,15 +75,11 @@ export function createBridgeConnection({
   function disconnect() {
     const connection = current;
     if (!connection) return;
-    trace?.socket(connection.generation, "disconnect", connection.socket);
     current = null;
     status.connected = false;
     connection.registered = false;
     clearInterval(connection.heartbeat);
-    for (const call of connection.pending.values()) {
-      call.trace?.mark("cancelled");
-      release(connection, call);
-    }
+    for (const call of connection.pending.values()) release(connection, call);
     const ws = connection.socket;
     ws.onopen = ws.onclose = ws.onerror = ws.onmessage = null;
     try { ws.close(); } catch {}
@@ -97,15 +92,11 @@ export function createBridgeConnection({
     queueReconnect();
   }
 
-  function send(connection, json, callTrace) {
+  function send(connection, json) {
     if (!isOpen(connection)) return;
     try {
-      callTrace?.send("send.before", connection.socket);
       connection.socket.send(json);
-      callTrace?.send("send.after", connection.socket);
-      return true;
     } catch {
-      callTrace?.send("send.failed", connection.socket);
       // No retry: the peer may have received the frame.
       fail(connection, "Bridge send failed. Pending actions have unknown outcomes.");
     }
@@ -131,14 +122,11 @@ export function createBridgeConnection({
     connection.heartbeat = setInterval(() => {
       if (!owns(connection)) return;
       if (!isOpen(connection) || connection.awaitingPong != null) {
-        trace?.socket(connection.generation, "pong.timeout", connection.socket);
         fail(connection, "Bridge heartbeat timed out. Pending actions have unknown outcomes.");
         return;
       }
       connection.awaitingPong = ++sequence;
-      if (send(connection, JSON.stringify({ type: "ping", id: sequence }))) {
-        trace?.socket(connection.generation, "ping.sent", connection.socket);
-      }
+      send(connection, JSON.stringify({ type: "ping", id: sequence }));
     }, HEARTBEAT_MS);
   }
 
@@ -152,31 +140,23 @@ export function createBridgeConnection({
     if (!isOpen(connection) || !connection.registered) return;
     const frame = { type: "tool/result", id: call.id, result };
     let json;
-    let byteLength;
-    call.trace?.mark("serialize.start");
     try {
-      ({ json, byteLength } = fitResult(frame, connection.maxPayloadBytes, call.name));
+      json = fitResult(frame, connection.maxPayloadBytes, call.name).json;
     } catch {
-      call.trace?.mark("serialize.failed");
       frame.result = errorResult("Could not serialize tool result. Action outcome unknown. Check before retrying.");
       json = JSON.stringify(frame);
     }
-    call.trace?.serialized(byteLength ?? new TextEncoder().encode(json).length);
-    send(connection, json, call.trace);
+    send(connection, json);
   }
 
-  async function dispatch(connection, message, receivedAt) {
+  async function dispatch(connection, message) {
     const { id, name } = message;
-    if (connection.pending.has(id)) {
-      connection.pending.get(id).trace?.mark("duplicate");
-      return;
-    }
+    if (connection.pending.has(id)) return;
     const startedAt = performance.now();
     const controller = new AbortController();
     const call = {
       id, name, startedAt, deadline: startedAt + CALL_TIMEOUT_MS,
       controller, signal: controller.signal,
-      trace: trace?.start(connection.generation, id, name, receivedAt),
       check() {
         if (performance.now() >= call.deadline) expire();
         if (!isOpen(connection) && !controller.signal.aborted) release(connection, call);
@@ -185,7 +165,6 @@ export function createBridgeConnection({
     };
     function expire() {
       if (connection.pending.get(id) !== call) return;
-      call.trace?.mark("timeout");
       finish(connection, call, errorResult("Bridge call timed out. Action outcome unknown. Check before retrying."));
     }
     connection.pending.set(id, call);
@@ -221,8 +200,6 @@ export function createBridgeConnection({
       pending: new Map(), maxPayloadBytes: LEGACY_BRIDGE_MAX_PAYLOAD_BYTES
     };
     current = connection;
-    const logSocket = (event, at) => trace?.socket(connection.generation, event, ws, at);
-    logSocket(generation === 1 ? "connect" : "reconnect");
     const clientNonce = newClientNonce();
     let handshake = "hello";
     ws.onopen = () => {
@@ -231,7 +208,6 @@ export function createBridgeConnection({
 
     ws.onmessage = async (event) => {
       if (!isOpen(connection)) return;
-      const receivedAt = performance.now();
       let message;
       try {
         message = JSON.parse(String(event.data));
@@ -272,7 +248,6 @@ export function createBridgeConnection({
           connection.maxPayloadBytes = message.maxPayloadBytes;
         }
         connection.heartbeatAck = message.capabilities?.heartbeatAck === true;
-        logSocket("registered");
         status.connected = true;
         status.lastError = "";
         reconnectDelayMs = baseDelayMs;
@@ -287,34 +262,22 @@ export function createBridgeConnection({
       }
 
       if (message.type === "ping") {
-        logSocket("ping.received", receivedAt);
         const pong = { type: "pong" };
         if (connection.heartbeatAck && Number.isSafeInteger(message.id)) pong.id = message.id;
-        if (send(connection, JSON.stringify(pong))) logSocket("pong.sent");
+        send(connection, JSON.stringify(pong));
         return;
       }
 
       if (message.type === "pong" && connection.heartbeatAck &&
           connection.awaitingPong != null && message.id === connection.awaitingPong) {
         connection.awaitingPong = null;
-        logSocket("pong.received", receivedAt);
-        return;
-      }
-
-      if (connection.registered && trace && message.type === "diagnostics/get") {
-        const json = JSON.stringify({ type: "diagnostics/result", trace: trace.read() });
-        if (new TextEncoder().encode(json).length <= connection.maxPayloadBytes) {
-          send(connection, json);
-        } else {
-          send(connection, JSON.stringify({ type: "diagnostics/result", error: "Trace exceeds peer limit" }));
-        }
         return;
       }
 
       if (connection.registered && message.type === "tool/call" &&
           ((typeof message.id === "string" && message.id) || Number.isFinite(message.id)) &&
           typeof message.name === "string" && message.name) {
-        await dispatch(connection, message, receivedAt);
+        await dispatch(connection, message);
       }
     };
 

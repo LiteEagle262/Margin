@@ -564,7 +564,7 @@ async function enableNetworkCapture(tabId, mode = "manual", call) {
       call?.check();
     } catch (error) {
       state.attached = false;
-      await detachDebugger(tabId, call);
+      await detachDebugger(tabId);
       state.lastError = error.message;
       throw error;
     }
@@ -588,13 +588,13 @@ async function startNetworkCapture(tabId, options = {}, call) {
   return "Network capture started on the active tab. Reload or interact with the page, then use get_network_logs to inspect requests.";
 }
 
-async function detachIfUnused(tabId, state, call) {
+async function detachIfUnused(tabId, state) {
   if (state.manualCapture || state.autoCapture) {
     state.capturing = true;
     return;
   }
   state.capturing = false;
-  await detachDebugger(tabId, call);
+  await detachDebugger(tabId);
   state.attached = false;
 }
 
@@ -613,7 +613,7 @@ async function stopNetworkCapture(tabId, options = {}, call) {
     state.manualCapture = false;
   }
 
-  await detachIfUnused(tabId, state, call);
+  await detachIfUnused(tabId, state);
   return options.mode === "auto" ? "Network auto-capture stopped." : "Network capture stopped.";
 }
 

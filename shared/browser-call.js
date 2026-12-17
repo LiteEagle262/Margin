@@ -2,7 +2,6 @@
 // API, and panel callers run without a bridge owner.
 export async function chromeCall(call, api, submit) {
   call?.check();
-  call?.trace?.api("api.submit", api);
   try {
     return await submit();
   } catch (err) {
@@ -10,36 +9,22 @@ export async function chromeCall(call, api, submit) {
       throw new Error(`${err.message} Action outcome unknown. Check before retrying.`);
     }
     throw err;
-  } finally {
-    call?.trace?.api("api.complete", api);
   }
-}
-
-// Cleanup can outlive its owner. Keep attribution without carrying a
-// cancelled signal or allowing ordinary operations to opt out of checks.
-export function cleanupContext(call) {
-  return { trace: call?.trace, check() {} };
 }
 
 // Unlike attach, a command can be abandoned immediately on abort. Wait for
 // attach itself so a late success still reaches the caller's finally block.
 export async function debuggerCommand(call, tabId, method, params) {
-  let cancel;
-  const command = chromeCall(call, `debugger.${method}`, () => new Promise((resolve, reject) => {
+  return chromeCall(call, `debugger.${method}`, () => new Promise((resolve, reject) => {
+    const cancel = () => reject(call.signal.reason);
+    call?.signal.addEventListener("abort", cancel, { once: true });
     chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
+      call?.signal.removeEventListener("abort", cancel);
       const err = chrome.runtime.lastError;
       if (err) reject(new Error(err.message));
       else resolve(result);
     });
   }));
-  if (!call) return command;
-  // Trace completion only when Chrome actually calls back, even if we
-  // already stopped waiting and started cleanup.
-  const aborted = new Promise((_, reject) => {
-    cancel = () => reject(call.signal.reason);
-    call.signal.addEventListener("abort", cancel, { once: true });
-  });
-  return Promise.race([command, aborted]).finally(() => call.signal.removeEventListener("abort", cancel));
 }
 
 export function attachDebugger(call, tabId) {
@@ -55,11 +40,11 @@ export function attachDebugger(call, tabId) {
   }));
 }
 
-export function detachDebugger(tabId, call) {
-  return chromeCall(cleanupContext(call), "debugger.detach", () => new Promise((resolve) => {
+export function detachDebugger(tabId) {
+  return new Promise((resolve) => {
     chrome.debugger.detach({ tabId }, () => {
       void chrome.runtime.lastError;
       resolve();
     });
-  }));
+  });
 }
