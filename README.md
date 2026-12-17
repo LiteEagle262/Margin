@@ -89,14 +89,15 @@ separate connection, so the MCP bridge above keeps working alongside it. Switch 
 
 ### 1.8.1
 
-Bridge calls time out after 115 seconds. Disconnecting stops further actions in a batch. If an action's
-outcome is unknown, check the page before retrying. Margin reconnects without replaying the call.
-
-To investigate a slow reply, turn on **Settings → Loom → Record bridge diagnostic trace**. Close the
-panel and DevTools, run the tool, then reopen **Settings → Loom → View trace**. Use **Refresh trace**
-to update the timings. The worker keeps the last 24 calls per bridge in memory. Each authenticated
-peer can request its own trace with `diagnostics/get`. Turning tracing off or restarting the worker
-clears the history.
+- Margin connects to Loom on its own when Loom is installed, and **Settings → Loom** shows the
+  connection and can switch it off.
+- The bridge handshake (v2) binds both proofs to the port and both nonces. It needs
+  `margin-mcp-server` 2.4.0 for the port binding; older servers still connect over v1.
+- Bridge tools run with the side panel closed. The service worker stays alive while a call runs.
+- Bridge calls time out after 115 seconds. Disconnecting stops further actions in a batch. If an
+  action's outcome is unknown, check the page before retrying.
+- A dropped or half-open connection is detected and replaced. Margin reconnects without replaying
+  the interrupted call.
 
 ## Development
 
